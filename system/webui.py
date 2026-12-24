@@ -1359,11 +1359,21 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path,opt={}){
   opt.headers={"Content-Type":"application/json","X-Asra-UI":"1",...(csrf?{"X-CSRF-Token":csrf}:{})};
-  const r=await fetch(path,opt); const d=await r.json().catch(()=>({}));
+  const timeout=opt.timeout||10000; delete opt.timeout;
+  const ctl=new AbortController(); opt.signal=ctl.signal;
+  const timer=setTimeout(()=>ctl.abort(),timeout);
+  let r;
+  try{ r=await fetch(path,opt); }
+  catch(e){
+    throw new Error(e&&e.name==="AbortError"
+      ?"サーバーからの応答がありません（タイムアウト）。接続を確認して再試行してください"
+      :"サーバーに接続できません。Wi-Fiやサーバーの起動状態を確認してください");
+  }finally{ clearTimeout(timer); }
+  const d=await r.json().catch(()=>({}));
   if(!r.ok) throw new Error(d.error||("HTTP "+r.status));
   return d;
 }
-const post=(p,b)=>api(p,{method:"POST",body:JSON.stringify(b||{})});
+const post=(p,b,timeout)=>api(p,{method:"POST",body:JSON.stringify(b||{}),timeout});
 const jbadge=j=>j?`<span class="jbadge j-${esc(j)}">${esc(j)}</span>`:"";
 
 async function boot(){
@@ -1590,6 +1600,8 @@ async function tabChat(){
     const prevTop=log.scrollTop, prevH=log.scrollHeight;
     const nearBottom=prevH-prevTop-log.clientHeight<120;
     if(!d.messages.length){
+      const errEmpty=log.querySelector("[data-load-error]");
+      if(errEmpty) errEmpty.remove();
       if(!log.querySelector(".empty")){
         log.innerHTML=`<div class="empty"><div class="big">何を調べますか？</div>
        サーバーのことで気になることを聞いてください。読み取り専用で調べて報告します。
@@ -1637,6 +1649,7 @@ async function tabChat(){
     else if(nearBottom) scrollBottom();
     else log.scrollTop=prevTop;
     first=false;
+    const errEl=$("#err"); if(errEl&&errEl.textContent.startsWith("更新できません")) errEl.textContent="";
     return d.messages.some(m=>m.status==="queued"||m.status==="running");
   };
   const ask=async()=>{
@@ -1647,25 +1660,56 @@ async function tabChat(){
     first=true; await render().catch(()=>{});
     startPoll();
   };
+  let pollFails=0;
   const startPoll=()=>{
     if(chatPoll) return;
     chatPoll=setInterval(async()=>{
       if(tab!=="chat"||!document.body.contains(log)){clearInterval(chatPoll);chatPoll=null;return;}
-      try{const running=await render(); if(!running){clearInterval(chatPoll);chatPoll=null;}}
-      catch(e){}
+      try{
+        const running=await render();
+        pollFails=0; $("#err").textContent="";
+        if(!running){clearInterval(chatPoll);chatPoll=null;}
+      }catch(e){
+        pollFails++;
+        // 失敗しても止めない。読み込み中表示は消して、状態を見せる
+        const empty=log.querySelector(".empty");
+        if(empty&&empty.textContent.includes("読み込み中")) empty.remove();
+        $("#err").textContent="更新できません: "+e.message+"（自動で再試行中 "+pollFails+"回目）";
+      }
     },2000);
   };
   $("#ask").onclick=ask;
   $("#q").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)ask();};
   $("#clear").onclick=async()=>{await post("/api/chat/clear");first=true;render();};
   try{const running=await render(); if(running) startPoll();}
-  catch(e){$("#err").textContent=e.message;}
+  catch(e){
+    // 読み込み中を残さず、エラーと再試行ボタンに置き換える。
+    // あわせてポーリングで自動再試行し、復旧したら通常表示に戻る
+    log.innerHTML=`<div class="empty" data-load-error="1"><div class="big">読み込めませんでした</div>
+      ${esc(e.message)}<br>自動で再試行します。
+      <div class="chips"><button id="chat-retry">今すぐ再試行</button></div></div>`;
+    const rb=$("#chat-retry");
+    if(rb) rb.onclick=async()=>{
+      try{const running=await render(); $("#err").textContent="";
+        if(running) startPoll();}
+      catch(e2){$("#err").textContent=e2.message;}
+    };
+    startPoll();
+  }
   const q=$("#q"); if(q&&innerWidth>640) q.focus();
 }
 
 /* ---------- 報告 ---------- */
 async function tabReports(){
-  const d=await api("/api/reports");
+  let d;
+  try{ d=await api("/api/reports"); }
+  catch(e){
+    $("#tabbody").innerHTML=`<div class="card"><h2>読み込めませんでした</h2>
+      <p class="err">${esc(e.message)}</p>
+      <div class="row"><button id="rep-retry">再試行</button></div></div>`;
+    const b=$("#rep-retry"); if(b) b.onclick=tabReports;
+    return;
+  }
   $("#tabbody").innerHTML=`<div class="card"><h2>検知履歴</h2>${eventsHtml(d.events)}</div>
   <div class="card"><h2>調査報告</h2>
   ${d.reports.length?`<table><tr><th>時刻</th><th>判定</th><th>トリガー</th><th>質問</th></tr>
@@ -1734,7 +1778,7 @@ function tabSettings(){
         </div>`).join("");
       box.querySelectorAll("[data-switch]").forEach(b=>b.onclick=async(ev)=>{
         ev.stopPropagation(); b.disabled=true; b.textContent="切り替え中…";
-        try{const r=await post("/api/model",{model_kind:b.dataset.switch});
+        try{const r=await post("/api/model",{model_kind:b.dataset.switch},120000);
           $("#msg").textContent=r.message||""; renderModels();
         }catch(e){$("#err").textContent=e.message; renderModels();}
       });
@@ -1757,7 +1801,19 @@ function tabSettings(){
     }catch(e){$("#err").textContent=e.message;}
   };
 }
-boot().catch(e=>{$("#app").innerHTML='<div class="card err">'+esc(e.message)+"</div>";});
+let bootTimer=null;
+async function bootRetry(){
+  try{ await boot(); if(bootTimer){clearInterval(bootTimer);bootTimer=null;} }
+  catch(e){
+    $("#app").innerHTML=`<div class="card"><h2>読み込めませんでした</h2>
+      <p class="err">${esc(e.message)}</p>
+      <p class="muted">5秒ごとに自動で再試行します。</p>
+      <div class="row"><button id="boot-retry">今すぐ再試行</button></div></div>`;
+    const b=$("#boot-retry"); if(b) b.onclick=bootRetry;
+    if(!bootTimer) bootTimer=setInterval(bootRetry,5000);
+  }
+}
+bootRetry();
 </script></body></html>
 """
 

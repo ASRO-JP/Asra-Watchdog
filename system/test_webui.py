@@ -170,6 +170,11 @@ def main():
         assert "-webkit-overflow-scrolling:touch;touch-action:pan-y" in page
         assert "#tabbody.scrollable{overflow-y:auto" in page
         assert 'classList.toggle("scrollable",tab!=="chat")' in page
+        # 読み込み中で固まらない: fetchタイムアウト+失敗時のエラー/再試行/自動再試行
+        assert "AbortController" in page and "タイムアウト" in page
+        assert "bootRetry" in page and "今すぐ再試行" in page
+        assert "chat-retry" in page and "data-load-error" in page
+        assert "自動で再試行中" in page
         code, d, _ = req("/api/job/cancel", {"job_id": "no-such-job"},
                          cookie=cookie, csrf=csrf)
         assert code == 200 and d["ok"] is False, (code, d)
