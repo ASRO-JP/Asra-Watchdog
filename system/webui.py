@@ -660,39 +660,122 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Asra ログ調査</title>
 <style>
-:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--text:#e6edf3;--muted:#8b949e;
---accent:#2f81f7;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);
-font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14px}
-header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center}
-header .logo{font-weight:700;font-size:16px}header .sub{color:var(--muted)}
-main{max-width:980px;margin:0 auto;padding:20px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px;margin-bottom:16px}
-h2{font-size:15px;margin:0 0 12px}h3{font-size:13px;color:var(--muted);margin:16px 0 8px}
-label{display:block;margin:12px 0 6px;color:var(--muted)}
-input,textarea,select{width:100%;background:#0d1117;border:1px solid var(--line);color:var(--text);
-border-radius:6px;padding:9px 10px;font:inherit}
-button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:9px 16px;
-font:inherit;cursor:pointer}button.sub{background:#21262d;color:var(--text);border:1px solid var(--line)}
-button:disabled{opacity:.5;cursor:wait}
-.radio{display:flex;gap:10px;border:1px solid var(--line);border-radius:8px;padding:12px;margin:8px 0;cursor:pointer}
-.radio.sel{border-color:var(--accent)}.radio b{display:block}.radio span{color:var(--muted);font-size:12px}
-.warnbox{border:1px solid var(--warn);color:#f0c674;border-radius:8px;padding:10px 12px;margin:10px 0;display:none}
-.err{color:var(--bad);margin-top:10px;white-space:pre-wrap}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-.badge{border:1px solid var(--line);border-radius:20px;padding:2px 10px;font-size:12px}
-.badge.ok{color:var(--ok);border-color:var(--ok)}.badge.bad{color:var(--bad);border-color:var(--bad)}
-.badge.warn{color:var(--warn);border-color:var(--warn)}
-table{width:100%;border-collapse:collapse}td,th{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left}
-tr.clickable{cursor:pointer}tr.clickable:hover{background:#1c2128}
-pre{white-space:pre-wrap;word-break:break-word;background:#0d1117;border:1px solid var(--line);
-border-radius:8px;padding:12px;max-height:480px;overflow:auto}
-.chatmsg{margin:10px 0}.chatmsg .who{color:var(--muted);font-size:12px}
-.step{color:var(--muted);font-size:12px}
+:root{--bg:#07080b;--panel:rgba(22,23,28,.72);--panel2:rgba(30,31,38,.78);
+--line:rgba(201,168,106,.18);--line2:rgba(255,255,255,.07);
+--text:#ece7dd;--muted:#a49c8d;--gold:#c9a86a;--gold2:#e8d0a0;--gold-dim:#8a734a;
+--ok:#7fc8a9;--warn:#e3b341;--bad:#e07a6b;--radius:18px;
+--shadow:0 24px 60px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05)}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;color:var(--text);font-size:14.5px;line-height:1.75;letter-spacing:.015em;
+font-family:"Hiragino Mincho ProN","Yu Mincho",serif;
+font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif;
+background:
+radial-gradient(1000px 500px at 85% -12%,rgba(201,168,106,.13),transparent 60%),
+radial-gradient(800px 460px at -12% 0,rgba(120,110,90,.10),transparent 55%),
+linear-gradient(180deg,#0a0b0f,#060709 55%,#08090c);min-height:100vh;background-attachment:fixed}
+code,pre,.step{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{position:sticky;top:0;z-index:10;padding:16px 26px;border-bottom:1px solid var(--line);
+display:flex;gap:14px;align-items:center;flex-wrap:wrap;
+background:rgba(8,9,12,.72);backdrop-filter:blur(18px) saturate(1.2);-webkit-backdrop-filter:blur(18px) saturate(1.2)}
+header .logo{font-weight:700;font-size:19px;letter-spacing:.28em;text-transform:uppercase;
+background:linear-gradient(120deg,#f0dcb2,var(--gold) 55%,#9a7d4c);
+-webkit-background-clip:text;background-clip:text;color:transparent}
+header .logo::after{content:"";display:block;height:1px;margin-top:3px;
+background:linear-gradient(90deg,var(--gold),transparent)}
+header .sub{color:var(--muted);letter-spacing:.18em;font-size:12px}
+main{max-width:980px;margin:0 auto;padding:34px 20px 64px}
+.card{background:linear-gradient(165deg,var(--panel2),var(--panel));
+border:1px solid var(--line);border-radius:var(--radius);
+padding:28px 30px;margin-bottom:20px;box-shadow:var(--shadow);
+backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);animation:rise .5s cubic-bezier(.22,.8,.3,1) both}
+h2{font-size:16px;font-weight:600;letter-spacing:.14em;margin:0 0 16px;color:#f2ead9}
+h2::after{content:"";display:block;width:34px;height:1px;margin-top:9px;
+background:linear-gradient(90deg,var(--gold),transparent)}
+h3{font-size:12px;font-weight:600;color:var(--gold);letter-spacing:.16em;margin:24px 0 10px}
+label{display:block;margin:14px 0 7px;color:var(--muted);font-size:12.5px;letter-spacing:.08em}
+input,textarea,select{width:100%;background:rgba(0,0,0,.35);border:1px solid var(--line2);color:var(--text);
+border-radius:12px;padding:11px 14px;font:inherit;transition:border-color .25s,box-shadow .25s,background .25s}
+input:focus,textarea:focus,select:focus{outline:none;border-color:rgba(201,168,106,.65);
+box-shadow:0 0 0 3px rgba(201,168,106,.14);background:rgba(0,0,0,.5)}
+button{background:linear-gradient(160deg,#ecd3a1,var(--gold) 55%,#a98850);color:#1c160c;border:0;
+border-radius:999px;padding:11px 24px;font:inherit;font-weight:700;letter-spacing:.06em;cursor:pointer;
+white-space:nowrap;transition:transform .18s,filter .2s,box-shadow .25s;
+box-shadow:0 8px 24px rgba(201,168,106,.22),inset 0 1px 0 rgba(255,255,255,.5)}
+button:hover:not(:disabled){filter:brightness(1.07);transform:translateY(-1px);
+box-shadow:0 12px 30px rgba(201,168,106,.3),inset 0 1px 0 rgba(255,255,255,.5)}
+button:active:not(:disabled){transform:translateY(0) scale(.985)}
+button.sub{background:rgba(255,255,255,.04);color:var(--text);border:1px solid var(--line);box-shadow:none;font-weight:600}
+button.sub:hover:not(:disabled){border-color:rgba(201,168,106,.5);background:rgba(201,168,106,.07)}
+button:disabled{opacity:.45;cursor:wait}
+.radio{display:flex;gap:12px;border:1px solid var(--line2);border-radius:14px;padding:16px 18px;margin:10px 0;
+cursor:pointer;background:rgba(255,255,255,.02);transition:border-color .25s,background .25s,transform .18s}
+.radio:hover{border-color:rgba(201,168,106,.45);transform:translateY(-1px)}
+.radio.sel{border-color:rgba(201,168,106,.8);background:linear-gradient(160deg,rgba(201,168,106,.13),rgba(201,168,106,.04));
+box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 10px 26px rgba(0,0,0,.3)}
+.radio b{display:block;letter-spacing:.05em}.radio span{color:var(--muted);font-size:12.5px}
+.warnbox{border:1px solid rgba(227,179,65,.45);color:#ecd28a;background:rgba(227,179,65,.06);
+border-radius:12px;padding:12px 15px;margin:12px 0;display:none;animation:rise .4s ease both}
+.err{color:var(--bad);margin-top:12px;white-space:pre-wrap}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+.badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;
+padding:4px 13px;font-size:11.5px;font-weight:600;letter-spacing:.1em;background:rgba(255,255,255,.03);color:var(--muted)}
+.badge.ok{color:var(--ok);border-color:rgba(127,200,169,.45);background:rgba(127,200,169,.08)}
+.badge.bad{color:var(--bad);border-color:rgba(224,122,107,.5);background:rgba(224,122,107,.08)}
+.badge.warn{color:var(--warn);border-color:rgba(227,179,65,.45);background:rgba(227,179,65,.08)}
+.jbadge{display:inline-flex;align-items:center;gap:7px;border-radius:999px;padding:3px 13px;
+font-size:12px;font-weight:700;letter-spacing:.12em;border:1px solid;animation:pop .45s cubic-bezier(.22,.8,.3,1) both}
+.jbadge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 8px currentColor}
+.jbadge.j-正常{color:var(--ok);border-color:rgba(127,200,169,.5);background:rgba(127,200,169,.1)}
+.jbadge.j-注意{color:var(--warn);border-color:rgba(227,179,65,.5);background:rgba(227,179,65,.1)}
+.jbadge.j-障害{color:var(--bad);border-color:rgba(224,122,107,.55);background:rgba(224,122,107,.11)}
+.jbadge.j-不明{color:var(--muted);border-color:var(--line)}
+table{width:100%;border-collapse:collapse}
+td,th{padding:11px 10px;border-bottom:1px solid var(--line2);text-align:left;vertical-align:top}
+th{color:var(--gold);font-size:11.5px;font-weight:600;letter-spacing:.16em}
+tr.clickable{cursor:pointer;transition:background .2s}
+tr.clickable:hover{background:rgba(201,168,106,.06)}
+pre{white-space:pre-wrap;word-break:break-word;background:rgba(0,0,0,.42);
+border:1px solid var(--line2);border-left:2px solid rgba(201,168,106,.55);
+border-radius:12px;padding:16px 18px;max-height:480px;overflow:auto;animation:rise .45s ease both;line-height:1.7}
+.chatmsg{margin:18px 0;animation:rise .4s ease both}
+.chatmsg .who{color:var(--gold);font-size:11.5px;letter-spacing:.16em;margin-bottom:6px;font-weight:600}
+.chatmsg .bubble{background:rgba(255,255,255,.03);border:1px solid var(--line2);border-radius:14px;padding:12px 16px}
+.step{color:var(--muted);font-size:12px;padding:4px 0 4px 22px;position:relative;animation:slidein .35s ease both}
+.step::before{content:"—";position:absolute;left:2px;color:var(--gold)}
+.loading{display:inline-flex;align-items:center;gap:10px;color:var(--muted);font-size:13px;padding:6px 0}
+.spinner{width:15px;height:15px;border-radius:50%;border:1.5px solid var(--line2);
+border-top-color:var(--gold);animation:spin .9s linear infinite;flex:none}
+.dots::after{content:"";animation:dots 1.4s steps(4) infinite}
+.pulse-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);margin-right:8px;
+box-shadow:0 0 0 0 rgba(127,200,169,.5);animation:pulse 2s infinite;vertical-align:1px}
 .j-障害{color:var(--bad);font-weight:700}.j-注意{color:var(--warn);font-weight:700}.j-正常{color:var(--ok);font-weight:700}
-.tabs{display:flex;gap:8px;margin-bottom:16px}.tabs button{background:#21262d;color:var(--muted);border:1px solid var(--line)}
-.tabs button.sel{background:var(--accent);color:#fff;border-color:var(--accent)}
-.hidden{display:none}.muted{color:var(--muted);font-size:12px}
+.tabs{display:flex;gap:6px;margin-bottom:22px;overflow-x:auto;padding:5px;scrollbar-width:none;
+-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:999px;
+background:rgba(10,11,15,.6);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+box-shadow:var(--shadow)}
+.tabs::-webkit-scrollbar{display:none}
+.tabs button{flex:0 0 auto;background:transparent;color:var(--muted);border:1px solid transparent;
+box-shadow:none;display:inline-flex;align-items:center;gap:7px;padding:9px 18px;font-weight:600}
+.tabs button:hover{color:var(--text);transform:none;filter:none}
+.tabs button.sel{background:linear-gradient(160deg,#ecd3a1,var(--gold) 60%,#a98850);color:#1c160c;
+box-shadow:0 6px 18px rgba(201,168,106,.28),inset 0 1px 0 rgba(255,255,255,.5)}
+#tabbody{animation:fade .4s ease both}
+a{color:var(--gold2);text-decoration:none;border-bottom:1px solid rgba(201,168,106,.4)}
+a:hover{color:#f4e3ba}
+.hidden{display:none}.muted{color:var(--muted);font-size:12.5px}
+#dl-bar{background:linear-gradient(90deg,#a98850,var(--gold2))!important;
+box-shadow:0 0 12px rgba(201,168,106,.45)}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+@keyframes slidein{from{opacity:0;transform:translateX(-6px)}to{opacity:1;transform:none}}
+@keyframes pop{0%{opacity:0;transform:scale(.88)}60%{transform:scale(1.05)}100%{opacity:1;transform:scale(1)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pulse{70%{box-shadow:0 0 0 8px rgba(127,200,169,0)}100%{box-shadow:0 0 0 0 rgba(127,200,169,0)}}
+@keyframes dots{0%{content:""}25%{content:"."}50%{content:".."}75%{content:"..."}}
+@media(max-width:640px){main{padding:20px 12px 48px}.card{padding:20px 18px}
+header{padding:13px 16px}.tabs button{padding:9px 15px;font-size:13px}
+table{display:block;overflow-x:auto}td,th{white-space:normal}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
 <header><span class="logo">Asra</span><span class="sub">ログ調査システム</span>
 <span id="hdr-badges" class="row" style="margin-left:auto"></span></header>
@@ -708,6 +791,7 @@ async function api(path,opt={}){
   return d;
 }
 const post=(p,b)=>api(p,{method:"POST",body:JSON.stringify(b||{})});
+const jbadge=j=>j?`<span class="jbadge j-${esc(j)}">${esc(j)}</span>`:"";
 
 async function boot(){
   S=await api("/api/state"); csrf=S.csrf;
@@ -742,7 +826,7 @@ function viewSetup(){
   <div id="dl-wrap" style="margin:10px 0">
     <div class="muted" id="dl-label">モデルダウンロード状況を確認中…</div>
     <div style="height:14px;background:#8883;border-radius:7px;overflow:hidden;margin-top:6px">
-      <div id="dl-bar" style="height:100%;width:0%;background:var(--accent);transition:width .5s"></div>
+      <div id="dl-bar" style="height:100%;width:0%;background:var(--gold);transition:width .5s"></div>
     </div>
   </div>
   <h3>3. 管理パスワード</h3>
@@ -778,7 +862,7 @@ function viewSetup(){
         port:+$("#port").value,demo:$("#demo").checked,
         watch_logs:$("#logs").value.split("\n").map(s=>s.trim()).filter(Boolean)});
       $("#app").innerHTML=`<div class="card"><h2>セットアップ完了</h2>
-        <p>管理画面はこちらです:</p><p><a href="${esc(d.url)}" style="color:var(--accent)">${esc(d.url)}</a></p>
+        <p>管理画面はこちらです:</p><p><a href="${esc(d.url)}" style="color:var(--gold2)">${esc(d.url)}</a></p>
         <p class="muted">数秒後に自動で移動します…</p></div>`;
       setTimeout(()=>location.href=d.url,2500);
     }catch(e){$("#err").textContent=e.message;$("#go").disabled=false;}
@@ -802,8 +886,8 @@ let tab="status";
 function viewDashboard(){
   $("#app").innerHTML=`
   <div class="tabs">
-    <button data-t="status">監視状態</button><button data-t="chat">チャット（質問）</button>
-    <button data-t="reports">検知履歴・報告</button><button data-t="settings">設定</button>
+    <button data-t="status">◉ 監視</button><button data-t="chat">💬 チャット</button>
+    <button data-t="reports">▤ 履歴・報告</button><button data-t="settings">⚙ 設定</button>
     ${S.has_password?'<button id="logout" style="margin-left:auto">ログアウト</button>':""}
   </div><div id="tabbody"></div>`;
   document.querySelectorAll(".tabs button[data-t]").forEach(b=>
@@ -822,9 +906,9 @@ async function tabStatus(){
   <table>
    <tr><td>公開範囲</td><td>${S.bind==="lan"?`LAN公開（http://${esc(S.lan_ip||"")}:${S.port}/）`:"このデバイス内のみ（127.0.0.1）"}</td></tr>
    <tr><td>モデル</td><td>${S.model_ok?'<span class="j-正常">接続OK</span>':'<span class="j-障害">未接続</span> <span class="muted">./serve.sh で llama-server を起動してください</span>'}</td></tr>
-   <tr><td>ログ監視</td><td>${S.watcher_running?'<span class="j-正常">監視中</span> '+esc(S.watcher_logs.join(", ")):'停止中'}</td></tr>
+   <tr><td>ログ監視</td><td>${S.watcher_running?'<span class="pulse-dot"></span><span class="j-正常">監視中</span> '+esc(S.watcher_logs.join(", ")):'停止中'}</td></tr>
    <tr><td>モード</td><td>${S.demo?"デモ（疑似ホスト）":"実ホスト"}</td></tr>
-   <tr><td>直近の判定</td><td>${last?`<span class="j-${esc(last.judgement)}">【${esc(last.judgement)}】</span> ${esc(last.question)}`:"まだ報告はありません"}</td></tr>
+   <tr><td>直近の判定</td><td>${last?`${jbadge(last.judgement)} ${esc(last.question)}`:"まだ報告はありません"}</td></tr>
   </table>
   <div class="row" style="margin-top:14px">
     <button id="w-start">監視を開始</button>
@@ -856,7 +940,7 @@ function tabChat(){
   $("#tabbody").innerHTML=`<div class="card"><h2>Asraに質問（調査させる）</h2>
   <p class="muted">例:「ログインできない人がいる」「ディスク容量は大丈夫？」「SSH攻撃されてない？」
   Asraが読み取り専用ツールで調べて、判定と根拠を報告します。修正は提案のみです。</p>
-  <div id="chatlog">${chatLog.map(m=>`<div class="chatmsg"><div class="who">${esc(m.who)}</div>${m.html}</div>`).join("")}</div>
+  <div id="chatlog">${chatLog.map(m=>`<div class="chatmsg"><div class="who">${esc(m.who)} ${m.judgement?jbadge(m.judgement):""}</div><div class="bubble">${m.html}</div></div>`).join("")}</div>
   <div class="row"><input id="q" placeholder="質問を入力…" style="flex:1">
   <button id="ask">調査させる</button></div>
   <div class="err" id="err"></div></div>`;
@@ -864,7 +948,7 @@ function tabChat(){
     const q=$("#q").value.trim(); if(!q) return;
     $("#q").value=""; $("#ask").disabled=true;
     chatLog.push({who:"あなた",html:esc(q)});
-    const idx=chatLog.push({who:"Asra（調査中…）",html:'<span class="step">考え中…（CPU推論のため数分かかることがあります）</span>'})-1;
+    const idx=chatLog.push({who:"Asra（調査中…）",html:'<span class="loading"><span class="spinner"></span><span class="dots">考え中（CPU推論のため数分かかることがあります）</span></span>'})-1;
     tabChat();
     try{
       const res=await post("/api/ask",{question:q});
@@ -875,9 +959,9 @@ function tabChat(){
         await new Promise(r=>setTimeout(r,2000));
         const job=await api("/api/job?id="+job_id);
         chatLog[idx].html=(job.steps||[]).map(s=>`<div class="step">${esc(s)}</div>`).join("")+
-          (job.report?`<pre>${esc(job.report)}</pre>`:'<span class="step">調査中…</span>');
+          (job.report?`<pre>${esc(job.report)}</pre>`:'<span class="loading"><span class="spinner"></span><span class="dots">調査中</span></span>');
         if(job.status==="done"||job.status==="error"){
-          chatLog[idx].who="Asra"+(job.judgement?` 【${job.judgement}】`:"");
+          chatLog[idx].who="Asra"; chatLog[idx].judgement=job.judgement||"";
           tabChat(); break;
         }
         const el=$("#chatlog"); if(el) tabChat();
@@ -895,7 +979,7 @@ async function tabReports(){
   <div class="card"><h2>調査報告</h2>
   ${d.reports.length?`<table><tr><th>時刻</th><th>判定</th><th>トリガー</th><th>質問</th></tr>
    ${d.reports.map(r=>`<tr class="clickable" data-f="${esc(r.file)}"><td>${esc(r.time)}</td>
-   <td><span class="j-${esc(r.judgement)}">${esc(r.judgement)}</span></td>
+   <td>${jbadge(r.judgement)}</td>
    <td>${esc(r.trigger)}</td><td>${esc(r.question)}</td></tr>`).join("")}</table>`
    :'<p class="muted">報告はまだありません</p>'}
   <div id="report"></div></div>`;
