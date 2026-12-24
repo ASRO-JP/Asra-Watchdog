@@ -46,11 +46,29 @@ command -v curl >/dev/null || { echo "curl が必要です" >&2; exit 1; }
 python3 -c 'import sys; sys.exit(0 if sys.version_info>=(3,9) else 1)' || { echo "Python 3.9+ が必要です" >&2; exit 1; }
 
 # 1. システム配置（sudo不要、ユーザーディレクトリ内のみ）
-run mkdir -p "$INSTALL_DIR"
-if [ ! -f "$INSTALL_DIR/system/webui.py" ]; then
-  echo "システムをダウンロード中…"
-  if [ "$DRY" = 1 ]; then echo "[dry-run] curl -fsSL $REPO_TARBALL | tar xz -C $INSTALL_DIR --strip-components=1";
-  else curl -fsSL "$REPO_TARBALL" | tar xz -C "$INSTALL_DIR" --strip-components=1; fi
+# 既存インストールでも毎回最新に更新する（新規ファイル追加に追随するため）。
+# モデルGGUF・config.json・reports・buildは上書き/削除しない。
+run mkdir -p "$INSTALL_DIR/system" "$INSTALL_DIR/model"
+echo "システムをダウンロード中（既存の場合は更新）…"
+if [ "$DRY" = 1 ]; then
+  echo "[dry-run] curl -fsSL $REPO_TARBALL を一時展開し、system/ 一式を $INSTALL_DIR/system/ へ上書きコピー（config.json・model/*.gguf は保持）"
+else
+  TMPDIR_INSTALL="$(mktemp -d)"
+  trap 'rm -rf "$TMPDIR_INSTALL"' EXIT
+  curl -fsSL "$REPO_TARBALL" | tar xz -C "$TMPDIR_INSTALL" --strip-components=1
+  # 設定は念のため退避してから上書きし、後で戻す
+  if [ -f "$INSTALL_DIR/system/config.json" ]; then
+    cp -a "$INSTALL_DIR/system/config.json" "$TMPDIR_INSTALL/config.json.bak"
+  fi
+  cp -a "$TMPDIR_INSTALL/system/." "$INSTALL_DIR/system/"
+  # ルートのREADME/install.sh等も最新化（model/内のGGUFには触らない）
+  for f in README.md LICENSE NOTICE install.sh; do
+    [ -f "$TMPDIR_INSTALL/$f" ] && cp -a "$TMPDIR_INSTALL/$f" "$INSTALL_DIR/$f"
+  done
+  if [ -f "$TMPDIR_INSTALL/config.json.bak" ]; then
+    cp -a "$TMPDIR_INSTALL/config.json.bak" "$INSTALL_DIR/system/config.json"
+  fi
+  rm -rf "$TMPDIR_INSTALL"; trap - EXIT
 fi
 # tar展開で実行権限が落ちる場合があるため必ず付ける（start.sh/serve.sh）
 run chmod +x "$INSTALL_DIR"/system/*.sh
