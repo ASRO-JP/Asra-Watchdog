@@ -96,6 +96,58 @@ def lan_ip():
         return None
 
 
+# ---------------------------------------------------------------- 挨拶/雑談
+# 調査系の語があれば agent へ。無ければ挨拶・雑談として定型で短く返し、
+# モデルもツールも呼ばない（「こんにちは」で勝手に調査しないため）。
+INVESTIGATION_RE = re.compile(
+    r"ログ|エラー|障害|異常|問題|調べ|調査|確認|状態|大丈夫|平気|原因|"
+    r"ディスク|容量|メモリ|cpu|ssh|nginx|apache|サービス|ポート|証明書|dns|"
+    r"ログインでき|接続でき|つながら|遅い|重い|落ち|止ま|攻撃|不正|"
+    r"502|503|504|500|oom|error|fail|down|disk|memory|attack|status|check",
+    re.IGNORECASE)
+GREETING_RE = re.compile(
+    r"^(こんにちは|こんばんは|おはよう|こんちゃ|やあ|やっほ|どうも|"
+    r"ありがとう|あざす|お疲れ|おつかれ|バイバイ|さようなら|またね|"
+    r"元気|誰|だれ|何ができ|なにができ|使い方|ヘルプ|"
+    r"hello|hi|hey|thanks|thank you|bye|你好|您好|안녕)",
+    re.IGNORECASE)
+
+
+def smalltalk_reply(question):
+    """挨拶/雑談なら定型返信を返す。調査系質問なら None（agent へ）。"""
+    q = question.strip()
+    if INVESTIGATION_RE.search(q):
+        return None
+    if GREETING_RE.search(q):
+        if re.search(r"ありがとう|あざす|thanks|thank", q, re.IGNORECASE):
+            return "どういたしまして。サーバーのことで気になることがあれば聞いてください。"
+        if re.search(r"誰|だれ|何ができ|なにができ|使い方|ヘルプ", q):
+            return ("Asra Watchdog です。サーバーのログを監視して、異常があれば"
+                    "読み取り専用ツールで原因を調べ、正常／注意／障害を判定します。"
+                    "例:「ディスク容量は大丈夫？」「SSH攻撃されてない？」")
+        if re.search(r"バイバイ|さようなら|またね|bye", q, re.IGNORECASE):
+            return "またいつでもどうぞ。監視は続けています。"
+        return "こんにちは。サーバーのことで調べたいことがあれば聞いてください。"
+    # 調査系の語が無い短い入力も雑談扱い（勝手に調査を始めない）
+    if len(q) <= 30:
+        return ("ログ調査が専門です。例えば「ディスク容量は大丈夫？」"
+                "「SSH攻撃されてない？」のように聞いてください。")
+    return None
+
+
+# 監視ログ未設定時に提案する既定候補（存在するものだけ）
+DEFAULT_LOG_CANDIDATES = [
+    "/var/log/nginx/access.log", "/var/log/nginx/error.log",
+    "/var/log/apache2/access.log", "/var/log/apache2/error.log",
+    "/var/log/syslog", "/var/log/auth.log", "/var/log/messages",
+    "/var/log/secure",
+]
+
+
+def existing_log_candidates():
+    return [p for p in DEFAULT_LOG_CANDIDATES if os.path.isfile(p)]
+
+
 # ---------------------------------------------------------------- state
 class App:
     def __init__(self, demo_override=False, initial_port=DEFAULT_PORT):
@@ -467,17 +519,39 @@ class Handler(BaseHTTPRequestHandler):
         question = (data.get("question") or "").strip()
         if not question:
             return self.send_json({"error": "質問を入力してください"}, 400)
+        reply = smalltalk_reply(question)
+        if reply is not None:
+            return self.send_json({"reply": reply})
         job = APP.start_job("manual", question[:500])
         self.send_json({"job_id": job["id"]})
 
     def api_watch(self, data):
         if data.get("action") == "start":
-            logs = APP.config.get("watch_logs", [])
+            logs = [str(p).strip() for p in (data.get("logs") or [])
+                    if str(p).strip()][:20]
+            if logs:  # 候補から選んだ場合は設定にも保存
+                APP.config["watch_logs"] = logs
+                save_config(APP.config)
+            else:
+                logs = APP.config.get("watch_logs", [])
             if APP.demo and not logs:
                 import demo_scenario
                 logs = [demo_scenario.write_demo_log()]
+            if not logs:
+                cands = existing_log_candidates()
+                msg = ("監視するログがまだ設定されていません。"
+                       "「設定」タブでログファイルのパスを入れてください。")
+                if cands:
+                    msg += "このサーバーで見つかった候補から始めることもできます。"
+                return self.send_json(
+                    {"ok": False, "message": msg, "suggestions": cands})
             ok, msg = APP.start_watcher(logs)
-            self.send_json({"ok": ok, "message": msg}, 200 if ok else 400)
+            if not ok:
+                msg += "「設定」タブでパスを確認してください。"
+                return self.send_json(
+                    {"ok": False, "message": msg,
+                     "suggestions": existing_log_candidates()})
+            self.send_json({"ok": True, "message": msg})
         else:
             APP.stop_watcher()
             self.send_json({"ok": True, "message": "監視を停止しました"})
@@ -754,7 +828,13 @@ async function tabStatus(){
   </div><div class="err" id="err"></div><p class="muted" id="msg"></p></div>
   <div class="card"><h2>最近の検知</h2>${eventsHtml(d.events)}</div>`;
   const act=async(fn)=>{try{const r=await fn();$("#msg").textContent=r.message||"";
-    setTimeout(boot,800);}catch(e){$("#err").textContent=e.message;}};
+    if(r.suggestions&&r.suggestions.length){
+      $("#msg").innerHTML=esc(r.message||"")+"<br>候補: "+r.suggestions.map(esc).join(", ")+
+       '<br><button id="w-suggest" style="margin-top:8px">候補ログで監視を開始</button>';
+      $("#w-suggest").onclick=()=>act(()=>post("/api/watch",{action:"start",logs:r.suggestions}));
+      return;
+    }
+    if(r.ok) setTimeout(boot,800);}catch(e){$("#err").textContent=e.message;}};
   $("#w-start").onclick=()=>act(()=>post("/api/watch",{action:"start"}));
   $("#w-stop").onclick=()=>act(()=>post("/api/watch",{action:"stop"}));
   const inj=$("#inject"); if(inj) inj.onclick=()=>act(()=>post("/api/demo/inject"));
@@ -782,7 +862,10 @@ function tabChat(){
     const idx=chatLog.push({who:"Asra（調査中…）",html:'<span class="step">考え中…（CPU推論のため数分かかることがあります）</span>'})-1;
     tabChat();
     try{
-      const {job_id}=await post("/api/ask",{question:q});
+      const res=await post("/api/ask",{question:q});
+      if(res.reply){chatLog[idx].who="Asra";chatLog[idx].html=esc(res.reply);tabChat();
+        const b=$("#ask"); if(b) b.disabled=false; return;}
+      const job_id=res.job_id;
       while(true){
         await new Promise(r=>setTimeout(r,2000));
         const job=await api("/api/job?id="+job_id);

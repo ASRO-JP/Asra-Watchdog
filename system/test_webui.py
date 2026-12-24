@@ -104,6 +104,31 @@ def main():
             assert "testpass1" not in f.read()
         print("ok: 設定保存 / パスワードはハッシュ保存")
 
+        # 挨拶は調査せず定型返信（ジョブを作らない）
+        code, d, _ = req("/api/ask", {"question": "こんにちは"},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200 and d.get("reply") and "job_id" not in d, (code, d)
+        code, d, _ = req("/api/ask", {"question": "ありがとう"},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200 and d.get("reply"), (code, d)
+        # 調査系質問はジョブになる
+        code, d, _ = req("/api/ask", {"question": "ディスク容量は大丈夫？"},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200 and d.get("job_id"), (code, d)
+        print("ok: 挨拶は定型返信 / 調査系はジョブ")
+
+        # 監視ログが使えない状態で開始 → 400でなく案内メッセージ+候補
+        # （--demo 上書きのため未設定だとデモログにフォールバックするので、
+        #   存在しないパスで同じ案内経路を通す）
+        req("/api/settings", {"watch_logs": ["/nonexistent/nope.log"]},
+            cookie=cookie, csrf=csrf)
+        code, d, _ = req("/api/watch", {"action": "start"},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200 and d["ok"] is False and "設定" in d["message"], (code, d)
+        assert "suggestions" in d, d
+        req("/api/settings", {"watch_logs": []}, cookie=cookie, csrf=csrf)
+        print("ok: 監視ログ未設定は案内メッセージ（HTTP 400にしない）")
+
         # デモ注入（モデル未起動でも検知イベントは積まれる）
         code, d, _ = req("/api/demo/inject", {}, cookie=cookie, csrf=csrf)
         assert code == 200, (code, d)
