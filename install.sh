@@ -49,6 +49,24 @@ command -v python3 >/dev/null || { echo "python3 が必要です" >&2; exit 1; }
 command -v curl >/dev/null || { echo "curl が必要です" >&2; exit 1; }
 python3 -c 'import sys; sys.exit(0 if sys.version_info>=(3,9) else 1)' || { echo "Python 3.9+ が必要です" >&2; exit 1; }
 
+# 0. 既に常駐中なら、更新前に止める（旧コードのまま動き続けないため。
+#    設定 config.json・モデル・チャット履歴・報告は保持され、最後に再起動する）
+WAS_RUNNING=0
+WEBUI_PIDFILE="$INSTALL_DIR/system/webui.pid"
+if [ -f "$WEBUI_PIDFILE" ] && kill -0 "$(cat "$WEBUI_PIDFILE" 2>/dev/null)" 2>/dev/null; then
+  WAS_RUNNING=1
+  if [ "$START" = 1 ] && [ "$SYSTEMD" = 0 ] && [ "$SYSTEMD_USER" = 0 ]; then
+    echo "既に常駐中です。新しいコードを反映するため、一度止めて更新後に再起動します…"
+    if [ "$DRY" = 1 ]; then
+      echo "[dry-run] bash $INSTALL_DIR/system/start.sh stop（更新後に再起動）"
+    else
+      bash "$INSTALL_DIR/system/start.sh" stop || true
+    fi
+  elif [ "$START" = 0 ]; then
+    echo "注意: 常駐中のプロセスは止めていません（--no-start）。新しいコードは次回再起動から反映されます"
+  fi
+fi
+
 # 1. システム配置（sudo不要、ユーザーディレクトリ内のみ）
 # 既存インストールでも毎回最新に更新する（新規ファイル追加に追随するため）。
 # モデルGGUF・config.json・reports・buildは上書き/削除しない。
@@ -175,7 +193,8 @@ WantedBy=default.target"
     mkdir -p "$UNIT_DIR"
     printf '%s\n' "$UNIT" > "$UNIT_DIR/asra-watchdog.service"
     systemctl --user daemon-reload
-    systemctl --user enable --now asra-watchdog
+    systemctl --user enable asra-watchdog
+    systemctl --user restart asra-watchdog  # 更新時は新コードで再起動
     echo "systemd userサービスで常駐開始しました。"
     echo "ログアウト後も動かすには: loginctl enable-linger $USER"
   fi
@@ -198,7 +217,8 @@ Restart=on-failure
 WantedBy=multi-user.target"
   if [ "$DRY" = 1 ]; then echo "[dry-run] $UNIT を /etc/systemd/system/asra-watchdog.service へ";
   else echo "$UNIT" | sudo tee /etc/systemd/system/asra-watchdog.service >/dev/null
-       sudo systemctl daemon-reload && sudo systemctl enable --now asra-watchdog; fi
+       sudo systemctl daemon-reload && sudo systemctl enable asra-watchdog \
+         && sudo systemctl restart asra-watchdog; fi  # 更新時は新コードで再起動
   echo "完了。セットアップ画面: http://127.0.0.1:8765/"
   exit 0
 fi
@@ -214,6 +234,9 @@ fi
 if [ "$START" = 1 ]; then
   # 既定は常駐起動（ターミナルを閉じても動く）。設定画面/CLIセットアップの
   # daemon 設定を start.sh が読む。--foreground 指定時はそちらが優先。
+  if [ "$WAS_RUNNING" = 1 ]; then
+    echo "新しいコードで再起動します（設定・モデルは保持）"
+  fi
   echo "起動します（既定は常駐。停止: bash $INSTALL_DIR/system/start.sh stop）"
   echo "管理画面: http://127.0.0.1:8765/"
   run bash "$INSTALL_DIR/system/start.sh" $DAEMON_ARG
