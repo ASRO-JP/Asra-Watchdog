@@ -87,13 +87,68 @@ if [ ! -x "$INSTALL_DIR/system/build/bin/llama-server" ] && ! command -v llama-s
   fi
 fi
 
-# 3. モデルGGUF（HFから、sha256検証付き、再開可能、進捗バー表示）
+# 3. モデルGGUF（HFから、sha256検証付き、再開可能）
+# 進捗は1行で横に進むバー表示（\rで同じ行を更新。curlの#滝表示にしない）
 MODEL="$INSTALL_DIR/model/$MODEL_FILE"
 run mkdir -p "$INSTALL_DIR/model"
 if [ ! -f "$MODEL" ]; then
   echo "モデルをダウンロード中（$MODEL_FILE、$MODEL_SIZE）…"
-  run curl -fL --progress-bar -C - -o "$MODEL.part" "$HF_MODEL_URL"
-  [ "$DRY" = 1 ] || mv "$MODEL.part" "$MODEL"
+  if [ "$DRY" = 1 ]; then
+    echo "[dry-run] python3 で $HF_MODEL_URL を $MODEL.part へ（.partがあればRange再開、1行バー表示）"
+  else
+    python3 - "$HF_MODEL_URL" "$MODEL.part" <<'PYEOF'
+import os, sys, time, urllib.request, urllib.error
+url, dest = sys.argv[1], sys.argv[2]
+have = os.path.getsize(dest) if os.path.exists(dest) else 0
+req = urllib.request.Request(url, headers={"User-Agent": "asra-watchdog-installer"})
+if have:
+    req.add_header("Range", f"bytes={have}-")
+try:
+    resp = urllib.request.urlopen(req)
+except urllib.error.HTTPError as e:
+    if e.code == 416 and have:  # 既に全部ある
+        print(f"\r[{'█'*20}] 100% ダウンロード済み", flush=True)
+        sys.exit(0)
+    raise
+if have and resp.status != 206:  # サーバーが再開非対応なら最初から
+    have = 0
+total = have + int(resp.headers.get("Content-Length") or 0)
+done, start, last, speed = have, time.time(), 0.0, 0.0
+tty = sys.stdout.isatty()
+def show(final=False):
+    pct = done * 100 // total if total else 0
+    filled = pct * 20 // 100
+    bar = "█" * filled + "░" * (20 - filled)
+    eta = ""
+    if speed > 0 and total > done:
+        s = int((total - done) / speed)
+        eta = f" 残り{s//60}:{s%60:02d}"
+    line = (f"[{bar}] {pct}% {done/1e9:.2f}/{total/1e9:.2f}GB"
+            f" {speed/1e6:.1f}MB/s{eta}")
+    if tty:
+        sys.stdout.write("\r" + line + "\033[K" + ("\n" if final else ""))
+    elif final or pct % 10 == 0:
+        sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+with open(dest, "ab" if have else "wb") as f:
+    while True:
+        chunk = resp.read(1 << 20)
+        if not chunk:
+            break
+        f.write(chunk)
+        done += len(chunk)
+        now = time.time()
+        if now - last >= 0.2:
+            inst = (done - have) / max(now - start, 0.01)
+            speed = inst if not speed else speed * 0.7 + inst * 0.3
+            show()
+            last = now
+show(final=True)
+if total and done < total:
+    sys.exit(f"ダウンロード未完了: {done}/{total} bytes（再実行で再開できます）")
+PYEOF
+    mv "$MODEL.part" "$MODEL"
+  fi
 fi
 if [ "$DRY" = 0 ] && command -v sha256sum >/dev/null; then
   echo "$MODEL_SHA256  $MODEL" | sha256sum -c - || { echo "sha256不一致。モデルを削除して再実行してください" >&2; exit 1; }
