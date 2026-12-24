@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from agent import clean_report, investigate  # noqa: E402
+from agent import InvestigationCancelled, clean_report, investigate  # noqa: E402
 from tools import ToolBox, listening_ports  # noqa: E402
 
 SS_LINE = ('LISTEN 0 5 0.0.0.0:12345 0.0.0.0:* '
@@ -115,6 +115,85 @@ def main():
         "listening_ports", {"port": 12345})
     assert "python3" in result, result
     print("ok: listening_ports(port) 引数")
+
+    # 7. 停止ボタン: cancel_event がセットされたら調査を打ち切る
+    import threading
+    event = threading.Event()
+    event.set()
+    try:
+        investigate(FakeClient([TOOL_CALL]), FakeToolBox(), "調べて",
+                    log=lambda s: None, cancel_event=event)
+        raise AssertionError("cancelled investigation should raise")
+    except InvestigationCancelled:
+        pass
+    # 生成中にセットされた場合も、ツール実行前に止まる
+    event2 = threading.Event()
+
+    class CancellingClient(FakeClient):
+        def chat(self, messages, max_tokens=700):
+            event2.set()
+            return TOOL_CALL
+
+    toolbox = FakeToolBox()
+    try:
+        investigate(CancellingClient([TOOL_CALL]), toolbox, "調べて",
+                    log=lambda s: None, cancel_event=event2)
+        raise AssertionError("cancelled investigation should raise")
+    except InvestigationCancelled:
+        pass
+    assert toolbox.calls == [], toolbox.calls
+    print("ok: 停止で調査を打ち切る（ツールも実行しない）")
+
+    # 8. Web UI ジョブのキャンセル: 状態/履歴に「停止しました」が残り、
+    #    実行スレッドが後から上書きしない
+    import tempfile
+    import time
+    tmp = tempfile.mkdtemp(prefix="asra-cancel-test-")
+    os.environ["ASRA_CONFIG"] = os.path.join(tmp, "config.json")
+    os.environ["ASRA_CHAT"] = os.path.join(tmp, "chat_history.json")
+    import webui
+
+    class FakeLlama:
+        def __init__(self, url=None):
+            self.cancelled = False
+
+        def health(self):
+            return True
+
+        def cancel(self):
+            self.cancelled = True
+
+    def blocking_investigate(client, toolbox, question, log=print,
+                             cancel_event=None):
+        log("手順1: ディスク容量を確認中")
+        assert cancel_event.wait(timeout=5), "cancel event never set"
+        raise InvestigationCancelled()
+
+    webui.LlamaClient = FakeLlama
+    webui.investigate = blocking_investigate
+    app = webui.App()
+    msg = app.chat_add({"id": "m1", "role": "assistant", "text": None,
+                        "status": "queued", "steps": [], "judgement": None,
+                        "report": None, "job_id": None, "time": "18:41"})
+    job = app.start_job("manual", "ディスク容量は大丈夫？", chat_msg_id="m1")
+    app.chat_update("m1", job_id=job["id"])
+    for _ in range(50):
+        if job["status"] == "running" and job["steps"]:
+            break
+        time.sleep(0.1)
+    assert job["status"] == "running", job
+    assert app.cancel_job(job["id"]) is True
+    assert job["status"] == "cancelled" and job["report"] == "停止しました", job
+    assert app.cancel_job(job["id"]) is False  # 二重停止は不可
+    assert app.cancel_job("no-such-job") is False
+    time.sleep(0.5)  # 実行スレッドが終わっても上書きされない
+    assert job["status"] == "cancelled" and job["report"] == "停止しました", job
+    assert app.active_jobs() == [], app.active_jobs()
+    view = [m for m in app.chat_view() if m["id"] == "m1"][0]
+    assert view["status"] == "cancelled", view
+    assert view["report"] == "停止しました", view
+    assert view["steps"], view  # 途中ステップも履歴に残る
+    print("ok: ジョブ停止 → 履歴に「停止しました」+途中ステップ")
 
     print("\nALL PASS")
 

@@ -160,6 +160,19 @@ def main():
         assert code == 200 and d.get("job_id"), (code, d)
         print("ok: 挨拶は定型返信 / 調査系はジョブ")
 
+        # 停止ボタン: ページにあり、存在しない/完了済みジョブは ok:false
+        with urllib.request.urlopen(BASE + "/", timeout=10) as resp:
+            page = resp.read().decode("utf-8")
+        assert "data-cancel" in page and "■ 停止" in page
+        assert "/api/job/cancel" in page
+        code, d, _ = req("/api/job/cancel", {"job_id": "no-such-job"},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200 and d["ok"] is False, (code, d)
+        # CSRF無しでは止められない
+        code, d, _ = req("/api/job/cancel", {"job_id": "x"}, cookie=cookie)
+        assert code == 403, (code, d)
+        print("ok: 停止ボタン / 停止API")
+
         # 監視ログが使えない状態で開始 → 400でなく案内メッセージ+候補
         # （--demo 上書きのため未設定だとデモログにフォールバックするので、
         #   存在しないパスで同じ案内経路を通す）

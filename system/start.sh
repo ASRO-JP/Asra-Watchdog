@@ -30,15 +30,26 @@ PY
 }
 
 stop_all() {
-  local stopped=0
+  local stopped=0 pids=""
   for pf in "$WEBUI_PIDFILE" "$LLAMA_PIDFILE"; do
     if pid_alive "$pf"; then
       pid="$(cat "$pf")"
+      pids="$pids $pid"
       # 常駐時は setsid で独立したプロセスグループ。子（webui.py）ごと止める
       kill -TERM -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
       stopped=1
     fi
     rm -f "$pf"
+  done
+  # 実際に止まるまで待つ（更新後の再起動でポート競合しないため）
+  for pid in $pids; do
+    for _ in $(seq 1 50); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    fi
   done
   if [ "$stopped" = 1 ]; then echo "停止しました"; else echo "動いていません"; fi
 }

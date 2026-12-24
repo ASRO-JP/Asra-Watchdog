@@ -10,7 +10,17 @@
 """
 import json
 import re
+import threading
 import urllib.request
+
+
+class InvestigationCancelled(Exception):
+    """ユーザーが停止ボタンを押した。"""
+
+
+def _check_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise InvestigationCancelled()
 
 SYSTEM_PROMPT = """あなたはAsra、ASROのサーバー調査AIです。サーバーのログと状態を読み取り専用ツールで調べ、障害の原因を特定して日本語で短く報告します。
 ルール:
@@ -169,7 +179,8 @@ def _fallback_report(question, tool_results):
         "【不明点】根本原因")
 
 
-def _force_final_report(client, messages, question, tool_results):
+def _force_final_report(client, messages, question, tool_results,
+                        cancel_event=None):
     """ツール使用を打ち切り、収集済みの結果だけで最終報告を出させる。"""
     finding = _port_finding(question, tool_results)
     hint = ""
@@ -188,10 +199,15 @@ def _force_final_report(client, messages, question, tool_results):
         "【判定】正常/注意/障害\n【結論】…\n【根拠】…\n"
         "【提案（要承認）】…\n【不明点】…" + hint})
     for _ in range(2):
+        _check_cancelled(cancel_event)
         try:
             out = client.chat(messages)
+        except InvestigationCancelled:
+            raise
         except Exception:  # noqa: BLE001 - モデル側失敗時は決定的報告へ
+            _check_cancelled(cancel_event)
             break
+        _check_cancelled(cancel_event)
         messages.append({"role": "assistant", "content": out})
         report = clean_report(out)
         jm = JUDGEMENT_RE.search(report)
@@ -209,8 +225,29 @@ class LlamaClient:
 
     def __init__(self, base_url="http://127.0.0.1:8080"):
         self.base_url = base_url.rstrip("/")
+        self._cancel_event = threading.Event()
+        self._active_resp = None
+        self._resp_lock = threading.Lock()
+
+    def cancel(self):
+        """進行中の生成を止める（HTTP接続を閉じる）。"""
+        self._cancel_event.set()
+        with self._resp_lock:
+            resp = self._active_resp
+        if resp is not None:
+            # 読み取り中のスレッドを起こすため、可能ならソケットも落とす
+            try:
+                sock = resp.fp.raw._sock  # noqa: SLF001
+                sock.shutdown(2)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def chat(self, messages, max_tokens=700):
+        _check_cancelled(self._cancel_event)
         body = json.dumps({
             "messages": messages,
             "temperature": 0,
@@ -220,8 +257,24 @@ class LlamaClient:
         req = urllib.request.Request(
             self.base_url + "/v1/chat/completions", data=body,
             headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=600) as r:
-            data = json.load(r)
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                with self._resp_lock:
+                    self._active_resp = r
+                if self._cancel_event.is_set():
+                    r.close()
+                    raise InvestigationCancelled()
+                data = json.load(r)
+        except InvestigationCancelled:
+            raise
+        except Exception:
+            # cancel() で接続を閉じた場合の読み取りエラーは停止として扱う
+            _check_cancelled(self._cancel_event)
+            raise
+        finally:
+            with self._resp_lock:
+                self._active_resp = None
+        _check_cancelled(self._cancel_event)
         text = data["choices"][0]["message"]["content"]
         # stop で切れた </tool_call> を補完
         if "<tool_call>" in text and "</tool_call>" not in text:
@@ -236,15 +289,22 @@ class LlamaClient:
             return False
 
 
-def investigate(client, toolbox, question, max_steps=6, log=print):
-    """質問を受けて調査ループを回し、(判定, 報告文, 履歴) を返す。"""
+def investigate(client, toolbox, question, max_steps=6, log=print,
+                cancel_event=None):
+    """質問を受けて調査ループを回し、(判定, 報告文, 履歴) を返す。
+
+    cancel_event がセットされると InvestigationCancelled を送出する
+    （生成中は client.cancel() 併用で接続ごと止める）。
+    """
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": question},
     ]
     tool_results = []
     for step in range(max_steps):
+        _check_cancelled(cancel_event)
         out = client.chat(messages)
+        _check_cancelled(cancel_event)
         messages.append({"role": "assistant", "content": out})
         report = clean_report(out)
         jm = JUDGEMENT_RE.search(report)
@@ -260,7 +320,9 @@ def investigate(client, toolbox, question, max_steps=6, log=print):
                 name, args = "", {}
             label = TOOL_LABELS.get(name, name or "不明なツール")
             log(f"手順{step + 1}: {label}を確認中")
+            _check_cancelled(cancel_event)
             result = toolbox.call(name, args)
+            _check_cancelled(cancel_event)
             tool_results.append(
                 {"name": name, "arguments": args, "result": str(result)})
             messages.append({"role": "user",
@@ -269,6 +331,7 @@ def investigate(client, toolbox, question, max_steps=6, log=print):
         # 判定もツールも無い出力: 判定を促して続行（上限で強制報告へ）
         messages.append({"role": "user",
                          "content": "根拠が揃ったら【判定】正常/注意/障害の形式で報告してください。"})
+    _check_cancelled(cancel_event)
     judgement, report = _force_final_report(
-        client, messages, question, tool_results)
+        client, messages, question, tool_results, cancel_event=cancel_event)
     return judgement, clean_report(report), messages

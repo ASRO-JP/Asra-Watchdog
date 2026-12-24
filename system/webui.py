@@ -43,7 +43,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from agent import LlamaClient, clean_report, investigate
+from agent import InvestigationCancelled, LlamaClient, clean_report, investigate
 from tools import ToolBox
 from watcher import PATTERNS, COOLDOWN_SEC, save_report, REPORTS
 
@@ -176,6 +176,9 @@ class App:
         self.demo_override = demo_override
         self.sessions = {}          # token -> csrf
         self.jobs = {}              # id -> job dict
+        self.jobs_lock = threading.Lock()
+        self.job_cancel = {}        # id -> threading.Event（停止ボタン用）
+        self.job_clients = {}       # id -> LlamaClient（生成中の接続を止める）
         self.events = deque(maxlen=100)   # 検知履歴（メモリ内）
         self.model_lock = threading.Lock()  # 調査は直列化（CPU推論のため）
         self.watcher_thread = None
@@ -243,7 +246,7 @@ class App:
             out = [dict(m) for m in self.chat]
         for m in out:
             job = self.jobs.get(m.get("job_id") or "")
-            if job and m.get("status") in ("queued", "running"):
+            if job and m.get("status") in ("queued", "running", "cancelled"):
                 m["status"] = job["status"]
                 m["steps"] = list(job["steps"])
                 if job.get("report"):
@@ -289,9 +292,33 @@ class App:
                "notify_mode": notify_mode,
                "created": datetime.now().strftime("%H:%M:%S"),
                "created_at": time.time()}
-        self.jobs[job_id] = job
+        with self.jobs_lock:
+            self.jobs[job_id] = job
+            self.job_cancel[job_id] = threading.Event()
         threading.Thread(target=self._run_job, args=(job,), daemon=True).start()
         return job
+
+    def cancel_job(self, job_id):
+        """調査中のジョブを止める。止められたら True。
+
+        状態は即「cancelled」にし、実行スレッド側は後から上書きしない。
+        生成中なら llama-server への接続も閉じて止める。
+        """
+        with self.jobs_lock:
+            job = self.jobs.get(job_id or "")
+            if not job or job["status"] not in ("queued", "running"):
+                return False
+            event = self.job_cancel.get(job_id)
+            if event is not None:
+                event.set()
+            job["status"] = "cancelled"
+            job["judgement"] = None
+            job["report"] = "停止しました"
+            client = self.job_clients.get(job_id)
+        if client is not None:
+            client.cancel()
+        self._finish_chat(job)
+        return True
 
     def _finish_chat(self, job):
         if job.get("chat_msg_id"):
@@ -313,41 +340,68 @@ class App:
                        "time": datetime.now().strftime("%H:%M")})
 
     def _job_step(self, job, s):
+        if job["status"] == "cancelled":
+            return
         job["steps"].append(clean_report(s))
         if job.get("chat_msg_id"):
             self.chat_update(job["chat_msg_id"], status="running",
                              steps=list(job["steps"]))
 
     def _run_job(self, job):
-        with self.model_lock:
-            job["status"] = "running"
-            if job.get("chat_msg_id"):
-                self.chat_update(job["chat_msg_id"], status="running", job_id=job["id"])
-            client = LlamaClient(self.llama_url)
-            if not client.health():
-                job["status"] = "error"
-                job["report"] = ("モデルサーバー（llama-server）に接続できません。"
-                                  "先に ./serve.sh で起動してください。")
+        cancel_event = self.job_cancel.get(job["id"])
+        try:
+            with self.model_lock:
+                with self.jobs_lock:
+                    if job["status"] == "cancelled":
+                        return  # 順番待ち中に停止された
+                    job["status"] = "running"
+                if job.get("chat_msg_id"):
+                    self.chat_update(job["chat_msg_id"], status="running",
+                                     job_id=job["id"])
+                client = LlamaClient(self.llama_url)
+                with self.jobs_lock:
+                    self.job_clients[job["id"]] = client
+                    already_cancelled = job["status"] == "cancelled"
+                if already_cancelled:
+                    client.cancel()
+                    return
+                if not client.health():
+                    if job["status"] == "cancelled":
+                        return
+                    job["status"] = "error"
+                    job["report"] = ("モデルサーバー（llama-server）に接続できません。"
+                                      "先に ./serve.sh で起動してください。")
+                    self._finish_chat(job)
+                    return
+                toolbox = self.toolbox()
+                try:
+                    judgement, report, _ = investigate(
+                        client, toolbox, job["question"],
+                        log=lambda s: self._job_step(job, s),
+                        cancel_event=cancel_event)
+                    report = clean_report(report)
+                except InvestigationCancelled:
+                    return  # cancel_job 側で「停止しました」保存済み
+                except Exception as e:  # noqa: BLE001
+                    if job["status"] == "cancelled":
+                        return
+                    job["status"] = "error"
+                    job["report"] = f"調査中にエラー: {e}"
+                    self._finish_chat(job)
+                    return
+                with self.jobs_lock:
+                    if job["status"] == "cancelled":
+                        return  # 完了直前に停止されたら結果は捨てる
+                    job["judgement"] = judgement
+                    job["report"] = report
+                    job["status"] = "done"
+                path = save_report(job["trigger"], job["question"], judgement,
+                                   report, toolbox.calls)
+                job["report_file"] = os.path.basename(path)[:-3] + ".json"
                 self._finish_chat(job)
-                return
-            toolbox = self.toolbox()
-            try:
-                judgement, report, _ = investigate(
-                    client, toolbox, job["question"],
-                    log=lambda s: self._job_step(job, s))
-                report = clean_report(report)
-            except Exception as e:  # noqa: BLE001
-                job["status"] = "error"
-                job["report"] = f"調査中にエラー: {e}"
-                self._finish_chat(job)
-                return
-            path = save_report(job["trigger"], job["question"], judgement,
-                               report, toolbox.calls)
-            job["judgement"] = judgement
-            job["report"] = report
-            job["report_file"] = os.path.basename(path)[:-3] + ".json"
-            job["status"] = "done"
-            self._finish_chat(job)
+        finally:
+            with self.jobs_lock:
+                self.job_clients.pop(job["id"], None)
 
     # ---- 定期チェック（何分に1回かは設定。結果の送り方は report_mode）
     def _scheduler_loop(self):
@@ -730,6 +784,7 @@ class Handler(BaseHTTPRequestHandler):
         routes = {
             "/api/logout": self.api_logout,
             "/api/ask": self.api_ask,
+            "/api/job/cancel": self.api_job_cancel,
             "/api/chat/clear": self.api_chat_clear,
             "/api/watch": self.api_watch,
             "/api/settings": self.api_settings,
@@ -882,6 +937,19 @@ class Handler(BaseHTTPRequestHandler):
         job = APP.start_job("manual", question, chat_msg_id=msg["id"])
         APP.chat_update(msg["id"], job_id=job["id"])
         self.send_json({"job_id": job["id"], "message_id": msg["id"]})
+
+    def api_job_cancel(self, data):
+        job_id = data.get("job_id") or data.get("id")
+        if not job_id and data.get("message_id"):
+            for m in APP.chat_view():
+                if m.get("id") == data["message_id"]:
+                    job_id = m.get("job_id")
+                    break
+        if APP.cancel_job(job_id):
+            self.send_json({"ok": True, "message": "停止しました"})
+        else:
+            self.send_json({"ok": False,
+                            "message": "停止できる調査がありません（完了済みかも）"})
 
     def api_chat_clear(self, data):
         with APP.chat_lock:
@@ -1129,6 +1197,7 @@ margin-right:7px;animation:pulse 2s infinite;vertical-align:1px}
 .chatwrap{display:flex;flex-direction:column;flex:1;min-height:0}
 .chathead{display:flex;align-items:center;justify-content:flex-end;padding:0 2px 2px}
 .chathead button{padding:5px 12px;font-size:12.5px;font-weight:500;color:var(--muted)}
+button.stop-btn{padding:5px 14px;font-size:13px;font-weight:600;color:var(--text)}
 #chatlog{flex:1;overflow-y:auto;padding:18px 2px 12px;min-height:280px;
 max-height:calc(100dvh - 215px);scroll-behavior:smooth}
 .msg{display:flex;margin:0 0 26px;animation:fade .3s ease both}
@@ -1312,7 +1381,8 @@ async function tabStatus(){
   $("#tabbody").innerHTML=`
   ${active.length?`<div class="card"><h2>調査中</h2>
     ${active.map(j=>`<p><span class="spinner" style="display:inline-block;vertical-align:-2px"></span>
-      ${esc(j.question)} <span class="muted">（${esc(j.created)} 開始・${j.steps.length}ステップ）</span></p>
+      ${esc(j.question)} <span class="muted">（${esc(j.created)} 開始・${j.steps.length}ステップ）</span>
+      <button class="sub stop-btn" data-cancel="${esc(j.id)}">■ 停止</button></p>
       ${(j.steps||[]).slice(-3).map(s=>`<div class="step">${esc(s)}</div>`).join("")}`).join("")}
     <div class="row" style="margin-top:10px"><button id="go-chat">チャットで見る</button></div></div>`:""}
   <div class="card"><h2>監視状態</h2>
@@ -1332,6 +1402,11 @@ async function tabStatus(){
   </div><div class="err" id="err"></div><p class="muted" id="msg"></p></div>
   <div class="card"><h2>最近の検知</h2>${eventsHtml(d.events)}</div>`;
   const gc=$("#go-chat"); if(gc) gc.onclick=()=>{tab="chat";viewDashboard();};
+  document.querySelectorAll("[data-cancel]").forEach(b=>b.onclick=async()=>{
+    b.disabled=true; b.textContent="停止中…";
+    try{await post("/api/job/cancel",{job_id:b.dataset.cancel});}catch(e){}
+    tabStatus();
+  });
   const act=async(fn)=>{try{const r=await fn();$("#msg").textContent=r.message||"";
     if(r.suggestions&&r.suggestions.length){
       $("#msg").innerHTML=esc(r.message||"")+"<br>候補: "+r.suggestions.map(esc).join(", ")+
@@ -1389,7 +1464,8 @@ function msgHtml(m){
   if(m.report) body+=reportHtml(m.report);
   if(running){
     const last=steps[steps.length-1];
-    body+=`<div class="typing"><span class="dot"></span>${m.status==="queued"?"順番待ち…":"調査中…"}${last?`<span style="font-size:12.5px">${esc(last)}</span>`:""}</div>`;
+    body+=`<div class="typing"><span class="dot"></span>${m.status==="queued"?"順番待ち…":"調査中…"}${last?`<span style="font-size:12.5px">${esc(last)}</span>`:""}
+      ${m.job_id?`<button class="sub stop-btn" data-cancel="${esc(m.job_id)}" title="調査を止める">■ 停止</button>`:""}</div>`;
   }else if(steps.length){
     body+=`<details class="steps"><summary>調査ステップ ${steps.length}件</summary>
      ${steps.map(s=>`<div class="step">${esc(s)}</div>`).join("")}</details>`;
@@ -1421,6 +1497,12 @@ async function tabChat(){
          <button data-q="エラーが出てないか確認して">エラーが出てないか確認して</button>
        </div></div>`;
     log.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>{$("#q").value=b.dataset.q;ask();});
+    log.querySelectorAll("[data-cancel]").forEach(b=>b.onclick=async()=>{
+      b.disabled=true; b.textContent="停止中…";
+      try{await post("/api/job/cancel",{job_id:b.dataset.cancel});}
+      catch(e){$("#err").textContent=e.message;}
+      first=true; await render().catch(()=>{});
+    });
     if(first||nearBottom) scrollBottom();
     first=false;
     return d.messages.some(m=>m.status==="queued"||m.status==="running");
