@@ -13,6 +13,7 @@ from agent import (  # noqa: E402
     InvestigationCancelled, ModelRequestError, clean_report, clip_tool_result,
     compact_messages, investigate)
 from tools import ToolBox, listening_ports  # noqa: E402
+from watcher import PATTERNS, detection_question, detection_signature  # noqa: E402
 
 SS_LINE = ('LISTEN 0 5 0.0.0.0:12345 0.0.0.0:* '
            'users:(("python3",pid=4242,fd=3))')
@@ -378,6 +379,24 @@ def main():
     assert judgement == "正常" and "python3" in report, report
     assert "4242" in report, report
     print("ok: 要約行からもフォールバック報告にプロセス名が入る")
+
+    # service_fail: 正常終了では発火せず、失敗文脈でのみ発火する
+    rx = dict((n, r) for n, r, *_ in PATTERNS)["service_fail"]
+    assert not rx.search(
+        "systemd[1]: cron.service: Main process exited, code=exited, status=0/SUCCESS")
+    assert rx.search(
+        "systemd[1]: myapp.service: Main process exited, code=killed, status=9/KILL")
+    assert rx.search("systemd[1]: myapp.service: Failed with result 'exit-code'.")
+    # 同じサービスの繰り返しは同じ署名、別サービスは別署名
+    a = detection_signature("service_fail", "x myapp.service: Failed to start")
+    b = detection_signature("service_fail", "y myapp.service: Failed with result")
+    c = detection_signature("service_fail", "x other.service: Failed to start")
+    assert a == b and a != c, (a, b, c)
+    # 調査質問には検知した実ログ行が入り、対象外サービスの推測を禁じる
+    q = detection_question("service_fail", "原因を調べて",
+                           "systemd[1]: myapp.service: Failed to start", "/var/log/syslog")
+    assert "myapp.service" in q and "app-api" not in q and "推測" in q, q
+    print("ok: service_fail検知（正常終了で誤発火しない/署名/根拠行）")
 
     print("\nALL PASS")
 

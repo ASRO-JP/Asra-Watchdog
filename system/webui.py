@@ -45,7 +45,8 @@ from urllib.parse import urlparse, parse_qs
 
 from agent import InvestigationCancelled, LlamaClient, clean_report, investigate
 from tools import ToolBox
-from watcher import PATTERNS, COOLDOWN_SEC, save_report, REPORTS
+from watcher import (PATTERNS, COOLDOWN_SEC, detection_question,
+                     detection_signature, save_report, REPORTS)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("ASRA_CONFIG", os.path.join(HERE, "config.json"))
@@ -72,6 +73,17 @@ MODEL_DIR = os.environ.get("ASRA_MODEL_DIR", os.path.join(os.path.dirname(HERE),
 REPORT_NAME_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9_-]+\.json$")
 CHAT_PATH = os.environ.get("ASRA_CHAT", os.path.join(os.path.dirname(CONFIG_PATH), "chat_history.json"))
 CHAT_MAX = 200
+# 検知クールダウンの永続化先（再起動・更新のたびに同じ検知が再発火しないため）
+WATCH_STATE_PATH = os.environ.get(
+    "ASRA_WATCH_STATE", os.path.join(os.path.dirname(CONFIG_PATH), "watch_state.json"))
+DEMO_LOG_PATH = os.path.join(HERE, "demo", "access.log")
+
+
+def is_demo_log(path):
+    try:
+        return os.path.realpath(str(path)) == os.path.realpath(DEMO_LOG_PATH)
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------- config
@@ -184,6 +196,8 @@ class App:
         self.watcher_thread = None
         self.watcher_stop = threading.Event()
         self.watcher_logs = []
+        self._watch_state_lock = threading.Lock()
+        self.last_fired = self._load_watch_state()  # signature -> epoch
         self.started_at = time.time()
         self.server = None
         self.server_thread = None
@@ -276,6 +290,43 @@ class App:
             ok = LlamaClient(self.llama_url).health()
             self._health_cache = (now, ok)
         return self._health_cache[1]
+
+    def _load_watch_state(self):
+        try:
+            with open(WATCH_STATE_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            fired = data.get("last_fired") if isinstance(data, dict) else None
+            if isinstance(fired, dict):
+                now = time.time()
+                return {str(k): float(v) for k, v in fired.items()
+                        if isinstance(v, (int, float))
+                        and now - float(v) <= COOLDOWN_SEC}
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+        return {}
+
+    def claim_detection(self, signature, now=None):
+        """クールダウン中なら False。発火を記録（永続化）して True。
+
+        メモリ内だけだと再起動・更新のたびに同じ検知が再発火するので、
+        watch_state.json に残してプロセスをまたいで抑制する。
+        """
+        now = time.time() if now is None else now
+        with self._watch_state_lock:
+            if now - self.last_fired.get(signature, 0) <= COOLDOWN_SEC:
+                return False
+            self.last_fired[signature] = now
+            self.last_fired = {k: v for k, v in self.last_fired.items()
+                               if now - v <= COOLDOWN_SEC}
+            try:
+                tmp = WATCH_STATE_PATH + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"last_fired": self.last_fired}, f)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, WATCH_STATE_PATH)
+            except OSError:
+                pass
+            return True
 
     def toolbox(self):
         if self.demo:
@@ -587,7 +638,14 @@ class App:
 
     def start_watcher(self, log_paths):
         self.stop_watcher()
-        paths = [p for p in log_paths if os.path.isfile(p)]
+        # デモログはデモモード明示時のみ。通常監視に混ざったら除外する。
+        # 逆にデモモードでは実ログを監視しない（疑似ホストと食い違うため）。
+        if self.demo:
+            paths = [p for p in log_paths
+                     if is_demo_log(p) and os.path.isfile(p)]
+        else:
+            paths = [p for p in log_paths
+                     if not is_demo_log(p) and os.path.isfile(p)]
         if not paths:
             return False, "監視できるログファイルがありません（パスを確認してください）"
         self.watcher_stop = threading.Event()
@@ -611,9 +669,8 @@ class App:
             f.seek(0, os.SEEK_END)
             files[p] = f
         hits = {name: deque() for name, *_ in PATTERNS}
-        last_fired = {}
         while not self.watcher_stop.is_set():
-            for f in files.values():
+            for log_path, f in files.items():
                 for line in f:
                     now = time.time()
                     for name, rx, thresh, window, question in PATTERNS:
@@ -623,33 +680,46 @@ class App:
                         dq.append(now)
                         while dq and dq[0] < now - window:
                             dq.popleft()
-                        if len(dq) >= thresh and now - last_fired.get(name, 0) > COOLDOWN_SEC:
-                            last_fired[name] = now
+                        if len(dq) < thresh:
+                            continue
+                        # 同じ検知（同じサービス/同じ内容）はクールダウン中
+                        # 再発火させない。再起動をまたいでも効く永続クールダウン。
+                        if not self.claim_detection(
+                                detection_signature(name, line), now):
                             dq.clear()
-                            self.events.appendleft({
-                                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                "trigger": name, "question": question})
-                            if not self.setting("deep_dive"):
-                                # 原因調査モードOFF: 検知だけ知らせて調べに行かない
-                                self.chat_add({
-                                    "id": secrets.token_hex(6), "role": "assistant",
-                                    "text": (f"検知: {name}\n{question}\n"
-                                             "（原因調査モードがOFFのため、"
-                                             "ここで止めています。設定でONにすると"
-                                             "原因まで調べます）"),
-                                    "status": "done", "steps": [],
-                                    "judgement": None, "report": None,
-                                    "job_id": None,
-                                    "time": datetime.now().strftime("%H:%M")})
-                                continue
-                            msg = self.chat_add({
+                            continue
+                        # 同じ検知の調査が進行中なら重ねて始めない
+                        if any(j["trigger"] == name and j["status"] in
+                               ("queued", "running") for j in self.jobs.values()):
+                            dq.clear()
+                            continue
+                        dq.clear()
+                        question = detection_question(
+                            name, question, line, log_path)
+                        self.events.appendleft({
+                            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "trigger": name, "question": question})
+                        if not self.setting("deep_dive"):
+                            # 原因調査モードOFF: 検知だけ知らせて調べに行かない
+                            self.chat_add({
                                 "id": secrets.token_hex(6), "role": "assistant",
-                                "text": f"検知: {name}\n{question}", "status": "queued",
-                                "steps": [], "judgement": None, "report": None,
+                                "text": (f"検知: {name}\n{question}\n"
+                                         "（原因調査モードがOFFのため、"
+                                         "ここで止めています。設定でONにすると"
+                                         "原因まで調べます）"),
+                                "status": "done", "steps": [],
+                                "judgement": None, "report": None,
                                 "job_id": None,
                                 "time": datetime.now().strftime("%H:%M")})
-                            job = self.start_job(name, question, chat_msg_id=msg["id"])
-                            self.chat_update(msg["id"], job_id=job["id"])
+                            continue
+                        msg = self.chat_add({
+                            "id": secrets.token_hex(6), "role": "assistant",
+                            "text": f"検知: {name}\n{question}", "status": "queued",
+                            "steps": [], "judgement": None, "report": None,
+                            "job_id": None,
+                            "time": datetime.now().strftime("%H:%M")})
+                        job = self.start_job(name, question, chat_msg_id=msg["id"])
+                        self.chat_update(msg["id"], job_id=job["id"])
             time.sleep(0.5)
         for f in files.values():
             f.close()
@@ -870,7 +940,8 @@ class Handler(BaseHTTPRequestHandler):
         model_kind = data.get("model_kind") or "q4"
         if model_kind not in MODELS:
             return self.send_json({"error": "モデルは q4 か q8 を選んでください"}, 400)
-        watch_logs = [str(p).strip() for p in (data.get("watch_logs") or []) if str(p).strip()]
+        watch_logs = [str(p).strip() for p in (data.get("watch_logs") or [])
+                      if str(p).strip() and not is_demo_log(str(p).strip())]
         cfg = {
             "setup_done": True,
             "bind": bind,
@@ -879,7 +950,9 @@ class Handler(BaseHTTPRequestHandler):
             "watch_logs": watch_logs,
             "model_kind": model_kind,
             **SETTING_DEFAULTS,
-            "demo": bool(data.get("demo")) or APP.demo_override,
+            # --demo はその起動限りの明示指定。設定に焼き付けて
+            # 通常起動でもデモが続く状態にしない（チェック時のみ保存）
+            "demo": bool(data.get("demo")),
             "llama_url": "http://127.0.0.1:8080",
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
@@ -965,14 +1038,15 @@ class Handler(BaseHTTPRequestHandler):
         if data.get("action") == "start":
             logs = [str(p).strip() for p in (data.get("logs") or [])
                     if str(p).strip()][:20]
+            logs = [p for p in logs if not is_demo_log(p)]
             if logs:  # 候補から選んだ場合は設定にも保存
                 APP.config["watch_logs"] = logs
                 save_config(APP.config)
             else:
-                logs = APP.config.get("watch_logs", [])
-            if APP.demo and not logs:
-                import demo_scenario
-                logs = [demo_scenario.write_demo_log()]
+                logs = [p for p in APP.config.get("watch_logs", [])
+                        if not is_demo_log(p)]
+            # 未設定なら検知しない。デモログへの自動フォールバックはしない
+            # （デモは「疑似障害を発生させる」ボタンの明示操作でのみ開始）
             if not logs:
                 cands = existing_log_candidates()
                 msg = ("監視するログがまだ設定されていません。"
@@ -996,7 +1070,8 @@ class Handler(BaseHTTPRequestHandler):
         cfg = APP.config
         if "watch_logs" in data:
             cfg["watch_logs"] = [str(p).strip() for p in data["watch_logs"]
-                                 if str(p).strip()][:20]
+                                 if str(p).strip()
+                                 and not is_demo_log(str(p).strip())][:20]
         if "demo" in data:
             cfg["demo"] = bool(data["demo"])
         if "check_interval_min" in data:
@@ -1024,6 +1099,18 @@ class Handler(BaseHTTPRequestHandler):
             cfg["password"] = hash_password(data["new_password"])
             APP.sessions.clear()
         save_config(cfg)
+        # 設定変更を監視へ即反映する。未設定/デモOFFなのに旧監視が
+        # 残って検知し続ける状態を作らない。
+        if "watch_logs" in data or "demo" in data:
+            if APP.demo:
+                # デモは明示ボタンでのみ開始。実ログ監視は止める。
+                if APP.watcher_running() and not all(
+                        is_demo_log(p) for p in APP.watcher_logs):
+                    APP.stop_watcher()
+            elif not cfg.get("watch_logs"):
+                APP.stop_watcher()
+            elif APP.watcher_running():
+                APP.start_watcher(cfg["watch_logs"])
         self.send_json({"ok": True,
                         "message": "保存しました（公開範囲の変更は --reset で再セットアップ）"})
 

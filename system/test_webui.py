@@ -14,7 +14,7 @@ PORT = 18765
 BASE = f"http://127.0.0.1:{PORT}"
 
 
-def req(path, data=None, cookie=None, csrf=None, ui=True):
+def req(path, data=None, cookie=None, csrf=None, ui=True, base=BASE):
     headers = {"Content-Type": "application/json"}
     if ui:
         headers["X-Asra-UI"] = "1"
@@ -23,7 +23,7 @@ def req(path, data=None, cookie=None, csrf=None, ui=True):
     if csrf:
         headers["X-CSRF-Token"] = csrf
     body = json.dumps(data).encode() if data is not None else None
-    r = urllib.request.Request(BASE + path, data=body, headers=headers,
+    r = urllib.request.Request(base + path, data=body, headers=headers,
                                method="POST" if data is not None else "GET")
     try:
         with urllib.request.urlopen(r, timeout=10) as resp:
@@ -183,7 +183,20 @@ def main():
         assert code == 200 and d["ok"] is False and "設定" in d["message"], (code, d)
         assert "suggestions" in d, d
         req("/api/settings", {"watch_logs": []}, cookie=cookie, csrf=csrf)
+        # 未設定ならデモログへ自動フォールバックせず、監視も始まらない
+        code, d, _ = req("/api/watch", {"action": "start"},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200 and d["ok"] is False, (code, d)
+        code, state, _ = req("/api/state", cookie=cookie)
+        assert state["watcher_running"] is False, state
+        # デモログは通常の監視対象として保存されない
+        demo_log = os.path.join(HERE, "demo", "access.log")
+        req("/api/settings", {"watch_logs": [demo_log]},
+            cookie=cookie, csrf=csrf)
+        code, state, _ = req("/api/state", cookie=cookie)
+        assert state["watch_logs"] == [], state
         print("ok: 監視ログ未設定は案内メッセージ（HTTP 400にしない）")
+        print("ok: 未設定でデモ検知しない / デモログは監視対象に保存されない")
 
         # チャット履歴がサーバー側に残る（サイトを閉じて開き直しても復元）
         code, d, _ = req("/api/chat", cookie=cookie)
@@ -210,6 +223,87 @@ def main():
         code, d, _ = req("/api/reports", cookie=cookie)
         assert any(e["trigger"] == "http_5xx" for e in d["events"]), d["events"]
         print("ok: デモ注入 → http_5xx 検知イベント")
+        # 同じ検知を繰り返し注入してもクールダウンで重複しない（永続化も確認）
+        req("/api/demo/inject", {}, cookie=cookie, csrf=csrf)
+        time.sleep(3)
+        code, d, _ = req("/api/reports", cookie=cookie)
+        assert sum(e["trigger"] == "http_5xx" for e in d["events"]) == 1, d["events"]
+        with open(os.path.join(tmp, "watch_state.json"), encoding="utf-8") as f:
+            assert any(k.startswith("http_5xx:")
+                       for k in json.load(f)["last_fired"])
+        print("ok: 同じ検知の繰り返し抑制（永続クールダウン）")
+
+        # ---- 通常モード（デモでない）実ログ監視
+        base2 = "http://127.0.0.1:18766"
+        log2 = os.path.join(tmp, "app.log")
+        with open(log2, "w", encoding="utf-8") as f:
+            f.write("start\n")
+        env2 = dict(env, ASRA_CONFIG=os.path.join(tmp, "config2.json"),
+                    ASRA_CHAT=os.path.join(tmp, "chat2.json"),
+                    ASRA_WATCH_STATE=os.path.join(tmp, "watch_state2.json"))
+        proc2 = subprocess.Popen(
+            [sys.executable, os.path.join(HERE, "webui.py"), "--port", "18766"],
+            env=env2, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            for _ in range(50):
+                try:
+                    code, state, _ = req("/api/state", base=base2)
+                    break
+                except Exception:
+                    time.sleep(0.2)
+            code, d, _ = req("/api/setup",
+                             {"bind": "local", "port": 18766, "password": "",
+                              "demo": False, "watch_logs": []}, base=base2)
+            assert code == 200 and d["ok"], (code, d)
+            time.sleep(1.0)
+            req("/api/settings", {"deep_dive": False, "check_interval_min": 0},
+                base=base2)
+            # 未設定では監視開始できず検知もしない
+            code, d, _ = req("/api/watch", {"action": "start"}, base=base2)
+            assert d["ok"] is False, (code, d)
+            code, d, _ = req("/api/watch", {"action": "start", "logs": [log2]},
+                             base=base2)
+            assert d["ok"], (code, d)
+            time.sleep(0.7)
+            with open(log2, "a", encoding="utf-8") as f:
+                f.write("systemd[1]: cron.service: Main process exited, "
+                        "code=exited, status=0/SUCCESS\n")
+            time.sleep(1.5)
+            code, d, _ = req("/api/reports", base=base2)
+            assert d["events"] == [], d["events"]  # 正常終了は検知しない
+            with open(log2, "a", encoding="utf-8") as f:
+                f.write("systemd[1]: myapp.service: Main process exited, "
+                        "code=killed, status=9/KILL\n")
+            time.sleep(1.5)
+            code, d, _ = req("/api/reports", base=base2)
+            assert len(d["events"]) == 1, d["events"]
+            assert "myapp.service" in d["events"][0]["question"]
+            assert "app-api" not in d["events"][0]["question"]
+            # 同じ検知の繰り返し＋監視再起動でも重複しない
+            with open(log2, "a", encoding="utf-8") as f:
+                f.write("systemd[1]: myapp.service: Failed with result "
+                        "'signal'.\n")
+            time.sleep(1.5)
+            req("/api/watch", {"action": "stop"}, base=base2)
+            req("/api/watch", {"action": "start", "logs": [log2]}, base=base2)
+            time.sleep(0.7)
+            with open(log2, "a", encoding="utf-8") as f:
+                f.write("systemd[1]: myapp.service: Failed to start.\n")
+            time.sleep(1.5)
+            code, d, _ = req("/api/reports", base=base2)
+            assert len(d["events"]) == 1, d["events"]
+            # 監視対象を空にしたら即停止し、以降は検知しない
+            req("/api/settings", {"watch_logs": []}, base=base2)
+            code, state, _ = req("/api/state", base=base2)
+            assert state["watcher_running"] is False, state
+            with open(log2, "a", encoding="utf-8") as f:
+                f.write("systemd[1]: other.service: Failed to start.\n")
+            time.sleep(1.5)
+            code, d, _ = req("/api/reports", base=base2)
+            assert len(d["events"]) == 1, d["events"]
+            print("ok: 通常監視（正常終了で誤発火なし/根拠行/繰り返し抑制/未設定で停止）")
+        finally:
+            proc2.terminate()
 
         print("\nALL PASS")
     finally:

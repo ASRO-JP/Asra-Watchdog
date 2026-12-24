@@ -35,7 +35,12 @@ PATTERNS = [
      "ディスク容量不足のエラーが出ている。調べて"),
     ("ssh_fail", re.compile(r"Failed password"), 10, 60,
      "SSH認証失敗が多発している。攻撃か誤操作か調べて"),
-    ("service_fail", re.compile(r"Failed to start|entered failed state|Main process exited", re.I), 1, 60,
+    # 「Main process exited」単体は正常終了（oneshot等）でも出るので、
+    # 失敗を示す文脈がある行だけを検知する（通常監視で繰り返し誤発火しないため）
+    ("service_fail", re.compile(
+        r"Failed to start|entered failed state|Failed with result|"
+        r"Main process exited, code=(killed|dumped|trapped|watchdog)|"
+        r"Main process exited.*status=[1-9]", re.I), 1, 60,
      "サービスが失敗している。原因を調べて"),
     ("cert", re.compile(r"certificate (has expired|verify failed)", re.I), 1, 60,
      "証明書エラーが出ている。調べて"),
@@ -43,6 +48,32 @@ PATTERNS = [
      "エラーログが急増している。原因を調べて"),
 ]
 COOLDOWN_SEC = 600
+
+_UNIT_RE = re.compile(r"([\w@.\-]+\.service)\b")
+
+
+def detection_signature(name, line):
+    """同じ検知かどうかのキー。サービス名があればそれ単位、無ければ
+    時刻・数値を伏せた行内容単位（再起動をまたいだクールダウン用）。"""
+    m = _UNIT_RE.search(line or "")
+    if m:
+        return f"{name}:{m.group(1)}"
+    norm = re.sub(r"\d+", "#", (line or "").strip().lower())[:200]
+    return f"{name}:{norm}"
+
+
+def detection_question(name, base_question, line, log_path=None):
+    """検知した実際の行を根拠として調査質問に入れる。
+
+    行が無いとモデルが学習データ由来のサービス名（app-api等）を
+    勝手に調べに行くため、対象はこの行に出ているものだけに限定する。
+    """
+    line = (line or "").strip()[:300]
+    where = f"（監視ログ: {log_path}）" if log_path else ""
+    return (f"{base_question}{where}\n"
+            f"検知したログ行: {line}\n"
+            "この行に出ているサービス・対象だけを調べてください。"
+            "行に出ていないサービス名を推測で調べないでください。")
 
 
 def save_report(trigger, question, judgement, report, tool_calls):
@@ -69,6 +100,9 @@ def run_investigation(client, toolbox, trigger, question):
 
 def watch(client, toolbox, log_paths, poll=1.0, duration=None, stop_after_first=False):
     """ログを tail して一次検知→調査。duration 秒で終了（デモ用）。"""
+    if not log_paths:
+        print("監視対象ログが未設定のため検知しません")
+        return
     files = {}
     for p in log_paths:
         f = open(p, encoding="utf-8", errors="replace")
@@ -89,10 +123,13 @@ def watch(client, toolbox, log_paths, poll=1.0, duration=None, stop_after_first=
                     dq.append(now)
                     while dq and dq[0] < now - window:
                         dq.popleft()
-                    if len(dq) >= thresh and now - last_fired.get(name, 0) > COOLDOWN_SEC:
-                        last_fired[name] = now
+                    sig = detection_signature(name, line)
+                    if len(dq) >= thresh and now - last_fired.get(sig, 0) > COOLDOWN_SEC:
+                        last_fired[sig] = now
                         dq.clear()
-                        run_investigation(client, toolbox, name, question)
+                        run_investigation(
+                            client, toolbox, name,
+                            detection_question(name, question, line, p))
                         if stop_after_first:
                             print("監視終了（デモ: 1件調査完了）", flush=True)
                             return
