@@ -36,11 +36,13 @@ class ModelRequestError(Exception):
 
 # ツール結果1件の上限（字）。tools.py 側の4000字よりさらに絞る。
 TOOL_RESULT_MAX_CHARS = 2000
-# 送信プロンプトの推定トークン予算。serve.sh の ctx 8192 から
+# 送信プロンプトの推定トークン予算。serve.sh の ctx 4096 から
 # 生成分（max_tokens 700）と余裕を引いた値。
-PROMPT_TOKEN_BUDGET = 5600
-# 400 リトライ時の予算。旧 ctx 4096 のサーバーでも通る大きさ。
-RETRY_TOKEN_BUDGET = 2400
+# ctx を 8192 にすると KV キャッシュだけで約1.2GB/スロット増え、
+# 常駐ホストのメモリを圧迫した実績があるため 4096 に抑える。
+PROMPT_TOKEN_BUDGET = 3000
+# 400 リトライ時の予算。さらに削って確実に通す。
+RETRY_TOKEN_BUDGET = 2000
 
 
 def _check_cancelled(cancel_event):

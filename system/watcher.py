@@ -107,6 +107,22 @@ def detection_question(name, base_question, line, log_path=None):
             "行に出ていないサービス名を推測で調べないでください。")
 
 
+REPORTS_MAX = 200  # 報告ファイルの保持上限（件）。古いものから消す
+
+
+def _prune_reports():
+    try:
+        names = sorted(n for n in os.listdir(REPORTS) if n.endswith(".json"))
+    except OSError:
+        return
+    for name in names[:-REPORTS_MAX]:
+        for ext in (".json", ".md"):
+            try:
+                os.remove(os.path.join(REPORTS, name[:-5] + ext))
+            except OSError:
+                pass
+
+
 def save_report(trigger, question, judgement, report, tool_calls):
     os.makedirs(REPORTS, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -117,6 +133,7 @@ def save_report(trigger, question, judgement, report, tool_calls):
         json.dump(payload, f, ensure_ascii=False, indent=2)
     with open(base + ".md", "w", encoding="utf-8") as f:
         f.write(f"# 調査報告 {ts}（トリガー: {trigger}）\n\n質問: {question}\n\n{report}\n")
+    _prune_reports()
     return base + ".md"
 
 

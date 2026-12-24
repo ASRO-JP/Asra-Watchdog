@@ -221,9 +221,11 @@ def main():
                      "<tool_response>\n" + f"結果{i} " + "ログ行です。" * 600
                      + "\n</tool_response>"})
     from agent import _messages_tokens
-    assert _messages_tokens(msgs) > 5600  # 圧縮前は予算超過
+    from agent import PROMPT_TOKEN_BUDGET, RETRY_TOKEN_BUDGET
+    assert PROMPT_TOKEN_BUDGET <= 3000  # ctx4096 前提（メモリ対策）
+    assert _messages_tokens(msgs) > PROMPT_TOKEN_BUDGET
     compacted = compact_messages(msgs)
-    assert _messages_tokens(compacted) <= 5600, _messages_tokens(compacted)
+    assert _messages_tokens(compacted) <= PROMPT_TOKEN_BUDGET, _messages_tokens(compacted)
     assert compacted[0]["content"].startswith("システム指示")
     assert "12345" in compacted[1]["content"]
     assert "結果5" in compacted[-1]["content"]  # 最新のツール結果は残る
@@ -231,8 +233,8 @@ def main():
     # 元の履歴は変更されない
     assert "<think>" in msgs[2]["content"]
     # リトライ用にさらに削れる（旧ctx 4096でも通る大きさ）
-    retry = compact_messages(msgs, 2400)
-    assert _messages_tokens(retry) <= 2400, _messages_tokens(retry)
+    retry = compact_messages(msgs, RETRY_TOKEN_BUDGET)
+    assert _messages_tokens(retry) <= RETRY_TOKEN_BUDGET, _messages_tokens(retry)
     print("ok: 履歴圧縮で予算内に収まる")
 
     # 11. 400 → 履歴を削って1回リトライして成功する
@@ -479,6 +481,65 @@ def main():
         lambda: service_status("nope.service"))
     assert "system / --user どちらにもありません" in result, result
     print("ok: service_status は --user 側も見る")
+
+    # メモリ自己防衛: RSS上限超えで再起動、調査中は待つ、緊急時は即再起動
+    app.config = {"model_kind": "q4"}
+    app._llama_pids = lambda: [99999]
+    restarted = []
+    app._restart_llama = lambda kind: restarted.append(kind) or (True, "")
+    app._mem_available_ratio = staticmethod(lambda *a, **k: 0.5)
+    app._rss_mb = staticmethod(lambda pid, *a, **k: 6000)  # 上限3584超え
+    assert app._memory_guard(now=100000.0) is True
+    time.sleep(0.3)
+    assert restarted == ["q4"], restarted
+    # クールダウン中は再起動しない
+    assert app._memory_guard(now=100100.0) is False
+    # 調査中は（緊急でなければ）待つ
+    app._last_llama_restart = 0.0
+    app.jobs["busy"] = {"id": "busy", "status": "running",
+                        "trigger": "manual", "question": "x", "steps": [],
+                        "created": "00:00:00", "created_at": 0}
+    assert app._memory_guard(now=200000.0) is False
+    # ホスト空きが危険水準なら調査中でも再起動
+    app._mem_available_ratio = staticmethod(lambda *a, **k: 0.01)
+    assert app._memory_guard(now=200100.0) is True
+    time.sleep(0.3)
+    assert restarted == ["q4", "q4"], restarted
+    # RSSが上限内なら何もしない
+    app._last_llama_restart = 0.0
+    app._rss_mb = staticmethod(lambda pid, *a, **k: 2000)
+    app._mem_available_ratio = staticmethod(lambda *a, **k: 0.5)
+    del app.jobs["busy"]
+    assert app._memory_guard(now=300000.0) is False
+    print("ok: メモリ自己防衛（RSS上限/調査中待機/緊急再起動/クールダウン）")
+
+    # ジョブ蓄積防止: 終了済みは上限まで間引かれる
+    for i in range(webui.JOBS_MAX + 20):
+        app.jobs[f"old{i}"] = {"id": f"old{i}", "status": "done",
+                               "trigger": "periodic", "question": "x",
+                               "steps": [], "created": "00:00:00",
+                               "created_at": i}
+    with app.jobs_lock:
+        app._prune_jobs_locked()
+    done = [j for j in app.jobs.values()
+            if j["status"] not in ("queued", "running")]
+    assert len(done) <= webui.JOBS_MAX, len(done)
+    print("ok: 終了済みジョブは上限まで間引かれる")
+
+    # serve.sh / install.sh のメモリ上限設定が入っている
+    here = os.path.dirname(os.path.abspath(__file__))
+    serve = open(os.path.join(here, "serve.sh"), encoding="utf-8").read()
+    for needle in ("-c \"$CTX\"", "ASRA_CTX:-4096", "--parallel 1",
+                   "--cache-ram 0", "MemoryMax=", "MemorySwapMax=0",
+                   "oom_score_adj"):
+        assert needle in serve, needle
+    assert "-c 8192" not in serve and '-t "$(nproc)"' not in serve
+    install = open(os.path.join(here, "..", "install.sh"),
+                   encoding="utf-8").read()
+    assert "MemoryMax=$UNIT_MEM_MAX" in install
+    assert "MemorySwapMax=0" in install and "OOMScoreAdjust=500" in install
+    print("ok: serve.sh/install.sh にメモリ上限（ctx4096/parallel1/cache-ram0/"
+          "MemoryMax/swap0）")
 
     print("\nALL PASS")
 

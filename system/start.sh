@@ -104,6 +104,8 @@ if [ "$DAEMON" = "true" ] && [ "${ASRA_DAEMON_CHILD:-}" != "1" ]; then
 fi
 
 # ---- フォアグラウンド本体（常駐時は上の子プロセスとして動く） ----
+# メモリ不足時はホストではなく Watchdog が先に落ちるようにする（子へ継承）
+echo 500 > /proc/self/oom_score_adj 2>/dev/null || true
 echo $$ > "$WEBUI_PIDFILE"
 LLAMA_STARTED=0
 cleanup() {

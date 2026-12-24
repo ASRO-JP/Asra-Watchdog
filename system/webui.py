@@ -80,6 +80,13 @@ MODEL_DIR = os.environ.get("ASRA_MODEL_DIR", os.path.join(os.path.dirname(HERE),
 REPORT_NAME_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9_-]+\.json$")
 CHAT_PATH = os.environ.get("ASRA_CHAT", os.path.join(os.path.dirname(CONFIG_PATH), "chat_history.json"))
 CHAT_MAX = 200
+JOBS_MAX = 50          # 終了済みジョブのメモリ内保持上限（件）
+ACTIVE_JOBS_MAX = 4    # queued+running の上限。超えた自動調査は積まない
+# 自己防衛: llama-server の RSS がこれを超えたら（調査中でなければ）再起動して
+# メモリを解放する。serve.sh の MemoryMax（Q4=4G/Q8=6G）より少し手前。
+LLAMA_RSS_LIMIT_MB = {"q4": 3584, "q8": 5632}
+MEM_AVAILABLE_MIN_RATIO = 0.05  # ホスト空きがこれ未満なら緊急再起動
+LLAMA_RESTART_COOLDOWN_SEC = 600
 # 検知クールダウンの永続化先（再起動・更新のたびに同じ検知が再発火しないため）
 WATCH_STATE_PATH = os.environ.get(
     "ASRA_WATCH_STATE", os.path.join(os.path.dirname(CONFIG_PATH), "watch_state.json"))
@@ -259,6 +266,7 @@ class App:
         self.last_check_at = None   # 定期チェック最終実行時刻
         self.next_check_at = None
         self._scheduler_stop = threading.Event()
+        self._last_llama_restart = 0.0
         threading.Thread(target=self._scheduler_loop, daemon=True).start()
 
     def setting(self, name):
@@ -451,6 +459,16 @@ class App:
         return ToolBox()
 
     # ---- 調査ジョブ（チャット質問 / 自動検知 共通）
+    def _prune_jobs_locked(self):
+        # 終了済みジョブを古い順に捨てる（常駐で無限に溜めない）
+        done = [j for j in self.jobs.values()
+                if j["status"] not in ("queued", "running")]
+        done.sort(key=lambda j: j.get("created_at", 0))
+        for j in done[:-JOBS_MAX] if len(done) > JOBS_MAX else []:
+            self.jobs.pop(j["id"], None)
+            self.job_cancel.pop(j["id"], None)
+            self.job_clients.pop(j["id"], None)
+
     def start_job(self, trigger, question, chat_msg_id=None, notify_mode="always"):
         job_id = secrets.token_hex(6)
         job = {"id": job_id, "trigger": trigger, "question": question,
@@ -460,6 +478,7 @@ class App:
                "created": datetime.now().strftime("%H:%M:%S"),
                "created_at": time.time()}
         with self.jobs_lock:
+            self._prune_jobs_locked()
             self.jobs[job_id] = job
             self.job_cancel[job_id] = threading.Event()
         threading.Thread(target=self._run_job, args=(job,), daemon=True).start()
@@ -574,11 +593,77 @@ class App:
                 self.job_clients.pop(job["id"], None)
 
     # ---- 定期チェック（何分に1回かは設定。結果の送り方は report_mode）
+    # ---- 自己防衛（メモリ監視）
+    @staticmethod
+    def _mem_available_ratio(meminfo_path="/proc/meminfo"):
+        try:
+            vals = {}
+            with open(meminfo_path) as f:
+                for line in f:
+                    k, _, v = line.partition(":")
+                    if k in ("MemTotal", "MemAvailable"):
+                        vals[k] = int(v.split()[0])
+            if vals.get("MemTotal"):
+                return vals.get("MemAvailable", 0) / vals["MemTotal"]
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
+    @staticmethod
+    def _rss_mb(pid, proc_root="/proc"):
+        try:
+            with open(f"{proc_root}/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) // 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
+    def _memory_guard(self, now=None):
+        """llama-server が膨張したら再起動してメモリを解放する。
+
+        - RSS が上限超え かつ 調査中でない → 再起動
+        - ホスト空きが危険水準 → 調査中でも再起動（ホスト保護優先。
+          調査はエラー/フォールバック報告になる）
+        再起動はクールダウン付き。再起動したら True。
+        """
+        now = time.time() if now is None else now
+        if now - self._last_llama_restart < LLAMA_RESTART_COOLDOWN_SEC:
+            return False
+        pids = self._llama_pids()
+        if not pids:
+            return False
+        rss = max((self._rss_mb(pid) or 0) for pid in pids)
+        kind = (self.config or {}).get("model_kind", "q4")
+        limit = LLAMA_RSS_LIMIT_MB.get(kind, LLAMA_RSS_LIMIT_MB["q4"])
+        ratio = self._mem_available_ratio()
+        emergency = ratio is not None and ratio < MEM_AVAILABLE_MIN_RATIO
+        if rss <= limit and not emergency:
+            return False
+        busy = any(j["status"] in ("queued", "running")
+                   for j in self.jobs.values())
+        if busy and not emergency:
+            return False  # 調査が終わるまで待つ
+        self._last_llama_restart = now
+        self.chat_add({"id": secrets.token_hex(6), "role": "assistant",
+                       "text": (f"メモリ自己防衛: llama-server RSS {rss}MB"
+                                f"（上限{limit}MB、ホスト空き"
+                                f"{'不明' if ratio is None else format(ratio, '.1%')}）"
+                                "のため再起動してメモリを解放します"),
+                       "status": "done", "steps": [], "judgement": None,
+                       "report": None,
+                       "time": datetime.now().strftime("%H:%M")})
+        threading.Thread(target=self._restart_llama, args=(kind,),
+                         daemon=True).start()
+        return True
+
     def _scheduler_loop(self):
         # 起動直後は走らせず、設定間隔ごとにチェックする。設定変更は次回から反映。
         while not self._scheduler_stop.wait(5):
             if not self.config:
                 continue
+            self._memory_guard()
             interval_min = self.setting("check_interval_min") or 0
             # テスト/調整用に秒指定があれば優先（画面からは分単位のみ）
             interval_sec = (self.config or {}).get("check_interval_sec") \
@@ -593,9 +678,9 @@ class App:
             if now < self.next_check_at:
                 continue
             self.next_check_at = now + interval_sec
-            if any(j["trigger"] == "periodic" and j["status"] in ("queued", "running")
+            if any(j["status"] in ("queued", "running")
                    for j in self.jobs.values()):
-                continue  # 前回がまだ終わっていない
+                continue  # 前回/他の調査がまだ終わっていない（積み上げない）
             self.last_check_at = now
             self.start_job(
                 "periodic",
@@ -802,6 +887,13 @@ class App:
                         label = detection_label(name, line)
                         # 「無視する」済みの検知（サービス）は出さない
                         if self.is_ignored(signature):
+                            dq.clear()
+                            continue
+                        # 調査が積み上がっている間は新しい自動調査を始めない
+                        # （クールダウンを消費しないので、空けば次に検知できる）
+                        if sum(1 for j in self.jobs.values()
+                               if j["status"] in ("queued", "running")) \
+                                >= ACTIVE_JOBS_MAX:
                             dq.clear()
                             continue
                         # 同じ検知（同じサービス/同じ内容）はクールダウン中
