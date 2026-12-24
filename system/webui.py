@@ -1124,29 +1124,29 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ログ調査</title>
 <style>
-:root{--bg:#212121;--panel:#2a2a2a;--panel2:#303030;--line:#ffffff1a;
---text:#ececec;--muted:#a3a3a3;--accent:#ececec;--accent2:#f4f4f4;
---ok:#4caf7d;--warn:#e0a83c;--bad:#e05c4c;--radius:16px}
+:root{color-scheme:light;--bg:#ffffff;--panel:#f7f7f8;--panel2:#f0f0f1;--line:#e5e5e5;
+--text:#0d0d0d;--muted:#6b6b6b;--accent:#0d0d0d;--accent2:#0d0d0d;
+--ok:#12805c;--warn:#b54708;--bad:#d92d20;--radius:16px}
 *{box-sizing:border-box}
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--text);font-size:16px;line-height:1.7;
 font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP","Segoe UI",sans-serif;
-min-height:100dvh;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+height:100dvh;overflow:hidden;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
 code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86em}
-header{position:sticky;top:0;z-index:20;height:52px;padding:0 16px;
-display:flex;gap:10px;align-items:center;background:rgba(33,33,33,.85);
+header{position:sticky;top:0;z-index:20;height:52px;padding:0 16px;border-bottom:1px solid var(--line);flex:none;
+display:flex;gap:10px;align-items:center;background:rgba(255,255,255,.92);
 backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 header .title{font-weight:600;font-size:15px;color:var(--text)}
 main{flex:1;width:100%;max-width:820px;margin:0 auto;padding:8px 16px 24px;display:flex;flex-direction:column;min-height:0}
-.card{background:transparent;border:1px solid var(--line);border-radius:var(--radius);
+.card{background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.04);border:1px solid var(--line);border-radius:var(--radius);
 padding:22px;margin-bottom:14px;animation:fade .25s ease both}
 h2{font-size:17px;font-weight:600;margin:0 0 14px}
 h3{font-size:13px;font-weight:600;color:var(--muted);margin:24px 0 8px}
 label{display:block;margin:14px 0 6px;color:var(--muted);font-size:13.5px}
 input,textarea,select{width:100%;background:var(--panel);border:1px solid var(--line);color:var(--text);
 border-radius:12px;padding:11px 14px;font:inherit;font-size:15px}
-input:focus,textarea:focus,select:focus{outline:none;border-color:#ffffff40}
-button{background:var(--accent2);color:#212121;border:0;border-radius:999px;padding:9px 18px;
+input:focus,textarea:focus,select:focus{outline:none;border-color:#bdbdbd;box-shadow:0 0 0 3px #0000000d}
+button{background:var(--accent2);color:#fff;border:0;border-radius:999px;padding:9px 18px;
 font:inherit;font-size:14.5px;font-weight:600;cursor:pointer;white-space:nowrap;transition:opacity .15s,transform .1s}
 button:hover:not(:disabled){opacity:.85}
 button:active:not(:disabled){transform:scale(.98)}
@@ -1155,10 +1155,10 @@ button.sub:hover:not(:disabled){background:var(--panel)}
 button:disabled{opacity:.4;cursor:wait}
 .radio{display:flex;gap:10px;border:1px solid var(--line);border-radius:14px;padding:15px 17px;
 margin:8px 0;cursor:pointer}
-.radio:hover{background:#ffffff08}
-.radio.sel{border-color:#ffffff55;background:#ffffff0d}
+.radio:hover{background:#f7f7f8}
+.radio.sel{border-color:#0d0d0d;background:#f7f7f8}
 .radio b{display:block;font-size:15px}.radio span{color:var(--muted);font-size:13px;line-height:1.55}
-.warnbox{border:1px solid rgba(224,168,60,.45);color:#ecc987;background:rgba(224,168,60,.07);
+.warnbox{border:1px solid rgba(224,168,60,.45);color:#93370d;background:#fffaeb;
 border-radius:12px;padding:12px 15px;margin:10px 0;display:none;font-size:14px}
 .err{color:var(--bad);margin-top:10px;white-space:pre-wrap;font-size:14px}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
@@ -1169,25 +1169,25 @@ padding:2px 10px;font-size:11.5px;font-weight:500;color:var(--muted)}
 .jbadge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:1px 11px;
 font-size:12.5px;font-weight:600;border:1px solid;margin-bottom:10px}
 .jbadge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
-.jbadge.j-正常{color:var(--ok);border-color:rgba(76,175,125,.45);background:rgba(76,175,125,.1)}
-.jbadge.j-注意{color:var(--warn);border-color:rgba(224,168,60,.45);background:rgba(224,168,60,.1)}
-.jbadge.j-障害{color:var(--bad);border-color:rgba(224,92,76,.45);background:rgba(224,92,76,.1)}
+.jbadge.j-正常{color:var(--ok);border-color:#a6f4c5;background:#ecfdf3}
+.jbadge.j-注意{color:var(--warn);border-color:#fedf89;background:#fffaeb}
+.jbadge.j-障害{color:var(--bad);border-color:#fecdca;background:#fef3f2}
 .jbadge.j-不明{color:var(--muted);border-color:var(--line)}
 table{width:100%;border-collapse:collapse;font-size:14.5px}
 td,th{padding:11px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 td:first-child{color:var(--muted);white-space:nowrap;width:1%;padding-right:20px}
 th{color:var(--muted);font-size:12.5px;font-weight:500}
-tr.clickable{cursor:pointer}tr.clickable:hover{background:#ffffff08}
-pre{white-space:pre-wrap;word-break:break-word;background:#171717;border:1px solid var(--line);
+tr.clickable{cursor:pointer}tr.clickable:hover{background:#f7f7f8}
+pre{white-space:pre-wrap;word-break:break-word;background:#f7f7f8;border:1px solid var(--line);
 border-radius:12px;padding:13px 15px;max-height:480px;overflow:auto;line-height:1.65;font-size:13px}
-.tabs{display:flex;gap:2px;margin:2px 0 10px;overflow-x:auto;scrollbar-width:none;justify-content:center}
+.tabs{display:flex;gap:2px;margin:0;padding:8px 0;border-bottom:1px solid var(--line);flex:none;overflow-x:auto;scrollbar-width:none;justify-content:center}
 .tabs::-webkit-scrollbar{display:none}
 .tabs button{flex:0 0 auto;background:transparent;color:var(--muted);border:0;padding:7px 14px;
 font-size:14px;font-weight:500;border-radius:999px}
-.tabs button:hover{color:var(--text);background:#ffffff0d;opacity:1}
+.tabs button:hover{color:var(--text);background:#f0f0f1;opacity:1}
 .tabs button.sel{background:var(--panel2);color:var(--text)}
 #tabbody{animation:fade .25s ease both;display:flex;flex-direction:column;flex:1;min-height:0}
-a{color:#9ec1ff}
+a{color:#175cd3}
 .muted{color:var(--muted);font-size:13px}
 .pulse-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);
 margin-right:7px;animation:pulse 2s infinite;vertical-align:1px}
@@ -1195,42 +1195,42 @@ margin-right:7px;animation:pulse 2s infinite;vertical-align:1px}
 .j-正常{color:var(--ok);font-weight:600}
 /* ---------- チャット（ChatGPT風） ---------- */
 .chatwrap{display:flex;flex-direction:column;flex:1;min-height:0}
-.chathead{display:flex;align-items:center;justify-content:flex-end;padding:0 2px 2px}
+.chathead{display:flex;align-items:center;justify-content:flex-end;padding:8px 2px;border-bottom:1px solid var(--line);flex:none}
 .chathead button{padding:5px 12px;font-size:12.5px;font-weight:500;color:var(--muted)}
 button.stop-btn{padding:5px 14px;font-size:13px;font-weight:600;color:var(--text)}
-#chatlog{flex:1;overflow-y:auto;padding:18px 2px 12px;min-height:280px;
-max-height:calc(100dvh - 215px);scroll-behavior:smooth}
-.msg{display:flex;margin:0 0 26px;animation:fade .3s ease both}
+#chatlog{flex:1;overflow-y:auto;padding:18px 2px 12px;min-height:0;overscroll-behavior:contain;scrollbar-gutter:stable}
+.msg{display:flex;margin:0;padding:20px 2px;border-bottom:1px solid var(--line)}
 .msg.user{justify-content:flex-end}
 .msg .col{display:flex;flex-direction:column;min-width:0}
 .msg.user .col{align-items:flex-end;max-width:78%}
 .msg.assistant .col{max-width:100%;width:100%}
 .bubble{padding:9px 18px;border-radius:24px;white-space:pre-wrap;word-break:break-word;
 background:var(--panel2);font-size:16px;line-height:1.6}
-.msg .meta{font-size:11px;color:#6e6e6e;margin-top:5px;padding:0 4px}
+.msg .meta{font-size:11px;color:#9a9a9a;margin-top:5px;padding:0 4px}
 .ai-body{font-size:16px;line-height:1.8;word-break:break-word}
 .ai-body p{margin:0 0 12px}
 .ai-body .lead{font-size:16.5px}
 .ai-body h4{font-size:13px;font-weight:600;color:var(--muted);margin:18px 0 6px;letter-spacing:.04em}
 .ai-body ul{margin:0 0 12px;padding-left:22px}
 .ai-body li{margin:3px 0}
-.ai-body li code{background:#171717;border:1px solid var(--line);border-radius:6px;padding:1px 7px;word-break:break-all}
+.ai-body li code{background:#f7f7f8;border:1px solid var(--line);border-radius:6px;padding:1px 7px;word-break:break-all}
 .steps{margin-top:14px}
 .steps summary{color:var(--muted);font-size:12.5px;cursor:pointer;list-style:none;display:inline-flex;gap:6px;align-items:center}
 .steps summary::-webkit-details-marker{display:none}
 .steps summary:hover{color:var(--text)}
 .step{color:var(--muted);font-size:12.5px;padding:2px 0 2px 16px;position:relative;line-height:1.6}
 .step::before{content:"·";position:absolute;left:4px}
-.typing{display:inline-flex;align-items:center;gap:9px;color:var(--muted);font-size:14.5px}
+.typing{display:flex;align-items:center;gap:9px;color:var(--muted);font-size:14.5px;min-height:44px}
+.msg.assistant.running .col{min-height:96px}
 .typing .dot{width:8px;height:8px;border-radius:50%;background:var(--text);animation:blink 1.2s infinite}
 .spinner{width:14px;height:14px;border-radius:50%;border:2px solid var(--line);
 border-top-color:var(--muted);animation:spin .8s linear infinite;flex:none;display:inline-block}
-.chatbar{position:sticky;bottom:0;padding:10px 0 calc(10px + env(safe-area-inset-bottom));
-background:linear-gradient(transparent,var(--bg) 30%)}
+.chatbar{flex:none;padding:10px 0 calc(10px + env(safe-area-inset-bottom));
+background:var(--bg);border-top:1px solid var(--line)}
 .composer{display:flex;align-items:center;gap:8px;background:var(--panel2);
-border:1px solid #ffffff14;border-radius:28px;padding:6px 6px 6px 20px;
-box-shadow:0 8px 28px rgba(0,0,0,.35)}
-.composer:focus-within{border-color:#ffffff30}
+border:1px solid #d9d9d9;border-radius:28px;padding:6px 6px 6px 20px;
+box-shadow:0 4px 20px rgba(0,0,0,.08)}
+.composer:focus-within{border-color:#bdbdbd}
 .composer input{flex:1;background:transparent;border:0;padding:9px 0;font-size:16px;min-width:0}
 .composer input:focus{outline:none;border:0}
 .composer input::placeholder{color:#8a8a8a}
@@ -1246,8 +1246,8 @@ border-radius:999px;padding:9px 16px;font-size:13.5px;font-weight:500}
 @keyframes spin{to{transform:rotate(360deg)}}
 @keyframes blink{0%,100%{opacity:.25}50%{opacity:1}}
 @keyframes pulse{70%{box-shadow:0 0 0 7px rgba(76,175,125,0)}100%{box-shadow:0 0 0 0 rgba(76,175,125,0)}}
-@media(max-width:640px){main{padding:4px 12px 14px}.card{padding:18px 16px}
-.msg.user .col{max-width:88%}#chatlog{max-height:calc(100dvh - 205px);padding:14px 0 8px}
+@media(max-width:640px){main{padding:4px 12px 10px}.card{padding:18px 16px}
+.msg.user .col{max-width:88%}#chatlog{padding:10px 0 8px}
 .empty{padding-top:9vh}.empty .big{font-size:22px}
 table{display:block;overflow-x:auto}td:first-child{white-space:normal}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
@@ -1302,7 +1302,7 @@ function viewSetup(){
     <span>3.98 GiB。重い分、量子化の劣化が小さい。</span></div></div>
   <div id="dl-wrap" style="margin:10px 0">
     <div class="muted" id="dl-label">モデルダウンロード状況を確認中…</div>
-    <div style="height:10px;background:#ffffff14;border-radius:5px;overflow:hidden;margin-top:6px">
+    <div style="height:10px;background:#ececec;border-radius:5px;overflow:hidden;margin-top:6px">
       <div id="dl-bar" style="height:100%;width:0%;background:var(--accent);transition:width .5s"></div>
     </div>
   </div>
@@ -1454,7 +1454,7 @@ function reportHtml(report){
 }
 function msgHtml(m){
   if(m.role==="user")
-    return `<div class="msg user"><div class="col"><div class="bubble">${esc(m.text)}</div>
+    return `<div class="msg user" data-mid="${esc(m.id||"")}"><div class="col"><div class="bubble">${esc(m.text)}</div>
       <div class="meta">${esc(m.time||"")}</div></div></div>`;
   const running=m.status==="queued"||m.status==="running";
   const steps=(m.steps||[]);
@@ -1470,7 +1470,7 @@ function msgHtml(m){
     body+=`<details class="steps"><summary>調査ステップ ${steps.length}件</summary>
      ${steps.map(s=>`<div class="step">${esc(s)}</div>`).join("")}</details>`;
   }
-  return `<div class="msg assistant"><div class="col">${body}
+  return `<div class="msg assistant${running?" running":""}" data-mid="${esc(m.id||"")}"><div class="col">${body}
     <div class="meta">${esc(m.time||"")}</div></div></div>`;
 }
 async function tabChat(){
@@ -1487,23 +1487,55 @@ async function tabChat(){
   const render=async()=>{
     if(!document.body.contains(log)) return false;
     const d=await api("/api/chat");
-    const nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<120;
-    log.innerHTML=d.messages.length?d.messages.map(msgHtml).join(""):
-      `<div class="empty"><div class="big">何を調べますか？</div>
+    const prevTop=log.scrollTop, prevH=log.scrollHeight;
+    const nearBottom=prevH-prevTop-log.clientHeight<120;
+    if(!d.messages.length){
+      if(!log.querySelector(".empty")){
+        log.innerHTML=`<div class="empty"><div class="big">何を調べますか？</div>
        サーバーのことで気になることを聞いてください。読み取り専用で調べて報告します。
        <div class="chips">
          <button data-q="ディスク容量は大丈夫？">ディスク容量は大丈夫？</button>
          <button data-q="SSH攻撃されてない？">SSH攻撃されてない？</button>
          <button data-q="エラーが出てないか確認して">エラーが出てないか確認して</button>
        </div></div>`;
-    log.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>{$("#q").value=b.dataset.q;ask();});
-    log.querySelectorAll("[data-cancel]").forEach(b=>b.onclick=async()=>{
-      b.disabled=true; b.textContent="停止中…";
-      try{await post("/api/job/cancel",{job_id:b.dataset.cancel});}
-      catch(e){$("#err").textContent=e.message;}
-      first=true; await render().catch(()=>{});
-    });
-    if(first||nearBottom) scrollBottom();
+        log.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>{$("#q").value=b.dataset.q;ask();});
+      }
+    }else{
+      const empty=log.querySelector(".empty"); if(empty) empty.remove();
+      const seen=new Set();
+      d.messages.forEach((m,i)=>{
+        const html=msgHtml(m), key=m.id||("i"+i); seen.add(key);
+        let el=log.querySelector(`[data-mid="${CSS.escape(key)}"]`);
+        if(!el){
+          const t=document.createElement("template"); t.innerHTML=html.trim();
+          el=t.content.firstElementChild; el.dataset.mid=key; el._html=html;
+          log.appendChild(el);
+        }else if(el._html!==html){
+          const t=document.createElement("template"); t.innerHTML=html.trim();
+          const ne=t.content.firstElementChild; ne.dataset.mid=key; ne._html=html;
+          // 開いている調査ステップは開いたままにする
+          const wasOpen=el.querySelector("details.steps")?.open;
+          if(wasOpen){const nd=ne.querySelector("details.steps"); if(nd) nd.open=true;}
+          el.replaceWith(ne); el=ne;
+        }
+        // 順序がずれていたら並べ直す（通常は起きない）
+        if(log.children[i]!==el) log.insertBefore(el,log.children[i]||null);
+      });
+      [...log.children].forEach(el=>{if(!seen.has(el.dataset.mid)) el.remove();});
+      log.querySelectorAll("[data-cancel]").forEach(b=>{
+        if(b._bound) return; b._bound=true;
+        b.onclick=async()=>{
+          b.disabled=true; b.textContent="停止中…";
+          try{await post("/api/job/cancel",{job_id:b.dataset.cancel});}
+          catch(e){$("#err").textContent=e.message;}
+          await render().catch(()=>{});
+        };
+      });
+    }
+    // スクロール位置を維持。最下部付近にいた時だけ追従する
+    if(first) scrollBottom();
+    else if(nearBottom) scrollBottom();
+    else log.scrollTop=prevTop;
     first=false;
     return d.messages.some(m=>m.status==="queued"||m.status==="running");
   };
@@ -1596,7 +1628,7 @@ function tabSettings(){
         <div class="radio ${kind===d.current?"sel":""}" data-model="${kind}">
           <div style="flex:1"><b>${esc(m.label)}${kind===d.current?"（使用中）":""}</b>
           <span>${m.ready?"ダウンロード済み":m.downloading?`ダウンロード中… ${m.percent}%`:"未ダウンロード（切り替えると取得します）"}${m.dl_error?" / エラー: "+esc(m.dl_error):""}</span>
-          ${m.downloading?`<div style="height:8px;background:#ffffff14;border-radius:4px;overflow:hidden;margin-top:6px"><div style="height:100%;width:${m.percent}%;background:var(--accent);transition:width .5s"></div></div>`:""}
+          ${m.downloading?`<div style="height:8px;background:#ececec;border-radius:4px;overflow:hidden;margin-top:6px"><div style="height:100%;width:${m.percent}%;background:var(--accent);transition:width .5s"></div></div>`:""}
           </div>
           ${kind===d.current?"":`<button data-switch="${kind}" ${m.downloading?"disabled":""}>${m.ready?"切り替える":"取得して切り替える"}</button>`}
         </div>`).join("");
