@@ -1056,112 +1056,131 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ログ調査</title>
 <style>
-:root{--bg:#101216;--panel:#171a20;--panel2:#1d2129;--line:#262b35;
---text:#e6e9ee;--muted:#9aa3b2;--accent:#4f8cff;--accent2:#2f6fe4;
---ok:#3fb97f;--warn:#e0a83c;--bad:#e05c4c;--radius:14px}
+:root{--bg:#212121;--panel:#2a2a2a;--panel2:#303030;--line:#ffffff1a;
+--text:#ececec;--muted:#a3a3a3;--accent:#ececec;--accent2:#f4f4f4;
+--ok:#4caf7d;--warn:#e0a83c;--bad:#e05c4c;--radius:16px}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font-size:14.5px;line-height:1.65;
-font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif;
-min-height:100vh;display:flex;flex-direction:column}
-code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-header{position:sticky;top:0;z-index:20;padding:12px 18px;border-bottom:1px solid var(--line);
-display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:rgba(16,18,22,.92);
-backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
-header .title{font-weight:700;font-size:16px}
-main{flex:1;width:100%;max-width:900px;margin:0 auto;padding:18px 14px 28px;display:flex;flex-direction:column}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
-padding:20px;margin-bottom:14px;animation:fade .25s ease both}
-h2{font-size:15px;margin:0 0 12px}
-h3{font-size:13px;color:var(--muted);margin:20px 0 8px}
-label{display:block;margin:12px 0 6px;color:var(--muted);font-size:12.5px}
-input,textarea,select{width:100%;background:#0d0f13;border:1px solid var(--line);color:var(--text);
-border-radius:10px;padding:10px 12px;font:inherit}
-input:focus,textarea:focus{outline:none;border-color:var(--accent)}
-button{background:var(--accent2);color:#fff;border:0;border-radius:10px;padding:10px 18px;
-font:inherit;font-weight:600;cursor:pointer;white-space:nowrap;transition:filter .15s,transform .1s}
-button:hover:not(:disabled){filter:brightness(1.12)}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font-size:16px;line-height:1.7;
+font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP","Segoe UI",sans-serif;
+min-height:100dvh;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86em}
+header{position:sticky;top:0;z-index:20;height:52px;padding:0 16px;
+display:flex;gap:10px;align-items:center;background:rgba(33,33,33,.85);
+backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
+header .title{font-weight:600;font-size:15px;color:var(--text)}
+main{flex:1;width:100%;max-width:820px;margin:0 auto;padding:8px 16px 24px;display:flex;flex-direction:column;min-height:0}
+.card{background:transparent;border:1px solid var(--line);border-radius:var(--radius);
+padding:22px;margin-bottom:14px;animation:fade .25s ease both}
+h2{font-size:17px;font-weight:600;margin:0 0 14px}
+h3{font-size:13px;font-weight:600;color:var(--muted);margin:24px 0 8px}
+label{display:block;margin:14px 0 6px;color:var(--muted);font-size:13.5px}
+input,textarea,select{width:100%;background:var(--panel);border:1px solid var(--line);color:var(--text);
+border-radius:12px;padding:11px 14px;font:inherit;font-size:15px}
+input:focus,textarea:focus,select:focus{outline:none;border-color:#ffffff40}
+button{background:var(--accent2);color:#212121;border:0;border-radius:999px;padding:9px 18px;
+font:inherit;font-size:14.5px;font-weight:600;cursor:pointer;white-space:nowrap;transition:opacity .15s,transform .1s}
+button:hover:not(:disabled){opacity:.85}
 button:active:not(:disabled){transform:scale(.98)}
-button.sub{background:var(--panel2);color:var(--text);border:1px solid var(--line)}
-button:disabled{opacity:.5;cursor:wait}
-.radio{display:flex;gap:10px;border:1px solid var(--line);border-radius:12px;padding:14px 16px;
-margin:8px 0;cursor:pointer;background:var(--panel2)}
-.radio.sel{border-color:var(--accent);background:rgba(79,140,255,.08)}
-.radio b{display:block}.radio span{color:var(--muted);font-size:12.5px}
-.warnbox{border:1px solid rgba(224,168,60,.5);color:#ecc987;background:rgba(224,168,60,.07);
-border-radius:10px;padding:11px 14px;margin:10px 0;display:none}
-.err{color:var(--bad);margin-top:10px;white-space:pre-wrap}
+button.sub{background:transparent;color:var(--text);border:1px solid var(--line)}
+button.sub:hover:not(:disabled){background:var(--panel)}
+button:disabled{opacity:.4;cursor:wait}
+.radio{display:flex;gap:10px;border:1px solid var(--line);border-radius:14px;padding:15px 17px;
+margin:8px 0;cursor:pointer}
+.radio:hover{background:#ffffff08}
+.radio.sel{border-color:#ffffff55;background:#ffffff0d}
+.radio b{display:block;font-size:15px}.radio span{color:var(--muted);font-size:13px;line-height:1.55}
+.warnbox{border:1px solid rgba(224,168,60,.45);color:#ecc987;background:rgba(224,168,60,.07);
+border-radius:12px;padding:12px 15px;margin:10px 0;display:none;font-size:14px}
+.err{color:var(--bad);margin-top:10px;white-space:pre-wrap;font-size:14px}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-.badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;
-padding:3px 11px;font-size:11.5px;font-weight:600;color:var(--muted);background:var(--panel2)}
+.badge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;
+padding:2px 10px;font-size:11.5px;font-weight:500;color:var(--muted)}
+.badge::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
 .badge.ok{color:var(--ok)}.badge.bad{color:var(--bad)}.badge.warn{color:var(--warn)}
-.jbadge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 11px;
-font-size:12px;font-weight:700;border:1px solid}
+.jbadge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:1px 11px;
+font-size:12.5px;font-weight:600;border:1px solid;margin-bottom:10px}
 .jbadge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
-.jbadge.j-正常{color:var(--ok);border-color:rgba(63,185,127,.5);background:rgba(63,185,127,.1)}
-.jbadge.j-注意{color:var(--warn);border-color:rgba(224,168,60,.5);background:rgba(224,168,60,.1)}
-.jbadge.j-障害{color:var(--bad);border-color:rgba(224,92,76,.5);background:rgba(224,92,76,.1)}
+.jbadge.j-正常{color:var(--ok);border-color:rgba(76,175,125,.45);background:rgba(76,175,125,.1)}
+.jbadge.j-注意{color:var(--warn);border-color:rgba(224,168,60,.45);background:rgba(224,168,60,.1)}
+.jbadge.j-障害{color:var(--bad);border-color:rgba(224,92,76,.45);background:rgba(224,92,76,.1)}
 .jbadge.j-不明{color:var(--muted);border-color:var(--line)}
-table{width:100%;border-collapse:collapse}
-td,th{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
-th{color:var(--muted);font-size:12px}
-tr.clickable{cursor:pointer}tr.clickable:hover{background:var(--panel2)}
-pre{white-space:pre-wrap;word-break:break-word;background:#0d0f13;border:1px solid var(--line);
-border-radius:10px;padding:12px 14px;max-height:480px;overflow:auto;line-height:1.6;font-size:13px}
-.tabs{display:flex;gap:4px;margin-bottom:14px;overflow-x:auto;scrollbar-width:none;
-background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:4px}
+table{width:100%;border-collapse:collapse;font-size:14.5px}
+td,th{padding:11px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+td:first-child{color:var(--muted);white-space:nowrap;width:1%;padding-right:20px}
+th{color:var(--muted);font-size:12.5px;font-weight:500}
+tr.clickable{cursor:pointer}tr.clickable:hover{background:#ffffff08}
+pre{white-space:pre-wrap;word-break:break-word;background:#171717;border:1px solid var(--line);
+border-radius:12px;padding:13px 15px;max-height:480px;overflow:auto;line-height:1.65;font-size:13px}
+.tabs{display:flex;gap:2px;margin:2px 0 10px;overflow-x:auto;scrollbar-width:none;justify-content:center}
 .tabs::-webkit-scrollbar{display:none}
-.tabs button{flex:1 0 auto;background:transparent;color:var(--muted);border:0;padding:9px 14px}
+.tabs button{flex:0 0 auto;background:transparent;color:var(--muted);border:0;padding:7px 14px;
+font-size:14px;font-weight:500;border-radius:999px}
+.tabs button:hover{color:var(--text);background:#ffffff0d;opacity:1}
 .tabs button.sel{background:var(--panel2);color:var(--text)}
 #tabbody{animation:fade .25s ease both;display:flex;flex-direction:column;flex:1;min-height:0}
-a{color:var(--accent)}
-.muted{color:var(--muted);font-size:12.5px}
+a{color:#9ec1ff}
+.muted{color:var(--muted);font-size:13px}
 .pulse-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);
 margin-right:7px;animation:pulse 2s infinite;vertical-align:1px}
-.j-障害{color:var(--bad);font-weight:700}.j-注意{color:var(--warn);font-weight:700}
-.j-正常{color:var(--ok);font-weight:700}
-/* ---------- チャット ---------- */
-.chatwrap{display:flex;flex-direction:column;flex:1;min-height:0;
-background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
-.chathead{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
-.chathead b{font-size:14.5px}
-.chathead .sub{color:var(--muted);font-size:12px}
-.chathead button{margin-left:auto;padding:6px 12px;font-size:12.5px}
-#chatlog{flex:1;overflow-y:auto;padding:16px 14px 8px;min-height:300px;
-max-height:calc(100dvh - 320px);scroll-behavior:smooth}
-.msg{display:flex;margin:0 0 14px;animation:fade .25s ease both}
+.j-障害{color:var(--bad);font-weight:600}.j-注意{color:var(--warn);font-weight:600}
+.j-正常{color:var(--ok);font-weight:600}
+/* ---------- チャット（ChatGPT風） ---------- */
+.chatwrap{display:flex;flex-direction:column;flex:1;min-height:0}
+.chathead{display:flex;align-items:center;justify-content:flex-end;padding:0 2px 2px}
+.chathead button{padding:5px 12px;font-size:12.5px;font-weight:500;color:var(--muted)}
+#chatlog{flex:1;overflow-y:auto;padding:18px 2px 12px;min-height:280px;
+max-height:calc(100dvh - 215px);scroll-behavior:smooth}
+.msg{display:flex;margin:0 0 26px;animation:fade .3s ease both}
 .msg.user{justify-content:flex-end}
-.bubble{max-width:82%;padding:10px 14px;border-radius:16px;white-space:pre-wrap;word-break:break-word}
-.msg.user .bubble{background:var(--accent2);color:#fff;border-bottom-right-radius:5px}
-.msg.assistant .bubble{background:var(--panel2);border:1px solid var(--line);border-bottom-left-radius:5px}
-.msg .meta{font-size:11px;color:var(--muted);margin-top:4px}
-.msg.user .meta{text-align:right}
-.msg .col{display:flex;flex-direction:column;max-width:82%}
-.msg .col .bubble{max-width:100%}
-.msg.user .col{align-items:flex-end}
-.steps{margin-top:8px;border-top:1px solid var(--line);padding-top:6px}
-.steps summary{color:var(--muted);font-size:12px;cursor:pointer;list-style:none}
+.msg .col{display:flex;flex-direction:column;min-width:0}
+.msg.user .col{align-items:flex-end;max-width:78%}
+.msg.assistant .col{max-width:100%;width:100%}
+.bubble{padding:9px 18px;border-radius:24px;white-space:pre-wrap;word-break:break-word;
+background:var(--panel2);font-size:16px;line-height:1.6}
+.msg .meta{font-size:11px;color:#6e6e6e;margin-top:5px;padding:0 4px}
+.ai-body{font-size:16px;line-height:1.8;word-break:break-word}
+.ai-body p{margin:0 0 12px}
+.ai-body .lead{font-size:16.5px}
+.ai-body h4{font-size:13px;font-weight:600;color:var(--muted);margin:18px 0 6px;letter-spacing:.04em}
+.ai-body ul{margin:0 0 12px;padding-left:22px}
+.ai-body li{margin:3px 0}
+.ai-body li code{background:#171717;border:1px solid var(--line);border-radius:6px;padding:1px 7px;word-break:break-all}
+.steps{margin-top:14px}
+.steps summary{color:var(--muted);font-size:12.5px;cursor:pointer;list-style:none;display:inline-flex;gap:6px;align-items:center}
 .steps summary::-webkit-details-marker{display:none}
-.step{color:var(--muted);font-size:12px;padding:2px 0 2px 14px;position:relative}
-.step::before{content:"·";position:absolute;left:3px}
-.report{margin-top:8px;white-space:pre-wrap;word-break:break-word;font-size:13.5px;
-background:#0d0f13;border:1px solid var(--line);border-radius:10px;padding:11px 13px}
-.typing{display:inline-flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}
+.steps summary:hover{color:var(--text)}
+.step{color:var(--muted);font-size:12.5px;padding:2px 0 2px 16px;position:relative;line-height:1.6}
+.step::before{content:"·";position:absolute;left:4px}
+.typing{display:inline-flex;align-items:center;gap:9px;color:var(--muted);font-size:14.5px}
+.typing .dot{width:8px;height:8px;border-radius:50%;background:var(--text);animation:blink 1.2s infinite}
 .spinner{width:14px;height:14px;border-radius:50%;border:2px solid var(--line);
-border-top-color:var(--accent);animation:spin .8s linear infinite;flex:none}
-.chatbar{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);
-background:var(--panel);position:sticky;bottom:0}
-.chatbar input{flex:1;border-radius:999px;padding:11px 16px}
-.chatbar button{border-radius:999px;padding:11px 20px}
-.empty{color:var(--muted);text-align:center;padding:36px 16px;font-size:13.5px}
-.chips{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:14px}
-.chips button{background:var(--panel2);color:var(--text);border:1px solid var(--line);
-border-radius:999px;padding:7px 14px;font-size:12.5px;font-weight:500}
+border-top-color:var(--muted);animation:spin .8s linear infinite;flex:none;display:inline-block}
+.chatbar{position:sticky;bottom:0;padding:10px 0 calc(10px + env(safe-area-inset-bottom));
+background:linear-gradient(transparent,var(--bg) 30%)}
+.composer{display:flex;align-items:center;gap:8px;background:var(--panel2);
+border:1px solid #ffffff14;border-radius:28px;padding:6px 6px 6px 20px;
+box-shadow:0 8px 28px rgba(0,0,0,.35)}
+.composer:focus-within{border-color:#ffffff30}
+.composer input{flex:1;background:transparent;border:0;padding:9px 0;font-size:16px;min-width:0}
+.composer input:focus{outline:none;border:0}
+.composer input::placeholder{color:#8a8a8a}
+.composer button{flex:none;width:38px;height:38px;border-radius:50%;padding:0;
+display:flex;align-items:center;justify-content:center;font-size:18px;line-height:1}
+.empty{color:var(--muted);text-align:center;padding:12vh 16px 24px}
+.empty .big{color:var(--text);font-size:26px;font-weight:600;margin-bottom:8px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:22px}
+.chips button{background:transparent;color:var(--text);border:1px solid var(--line);
+border-radius:999px;padding:9px 16px;font-size:13.5px;font-weight:500}
+.chips button:hover{background:var(--panel)}
 @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 @keyframes spin{to{transform:rotate(360deg)}}
-@keyframes pulse{70%{box-shadow:0 0 0 7px rgba(63,185,127,0)}100%{box-shadow:0 0 0 0 rgba(63,185,127,0)}}
-@media(max-width:640px){main{padding:12px 8px 18px}.card{padding:16px}
-.bubble,.msg .col{max-width:90%}#chatlog{max-height:calc(100dvh - 300px);padding:12px 10px 6px}
-table{display:block;overflow-x:auto}}
+@keyframes blink{0%,100%{opacity:.25}50%{opacity:1}}
+@keyframes pulse{70%{box-shadow:0 0 0 7px rgba(76,175,125,0)}100%{box-shadow:0 0 0 0 rgba(76,175,125,0)}}
+@media(max-width:640px){main{padding:4px 12px 14px}.card{padding:18px 16px}
+.msg.user .col{max-width:88%}#chatlog{max-height:calc(100dvh - 205px);padding:14px 0 8px}
+.empty{padding-top:9vh}.empty .big{font-size:22px}
+table{display:block;overflow-x:auto}td:first-child{white-space:normal}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
 <header><span class="title">ログ調査</span>
@@ -1186,8 +1205,8 @@ async function boot(){
   $("#hdr-badges").innerHTML =
     (S.demo?'<span class="badge warn">デモモード</span>':"")+
     (active?`<span class="badge warn">調査中 ${active}件</span>`:"")+
-    (S.setup_done?(S.bind==="lan"?'<span class="badge warn">LAN公開中</span>':'<span class="badge ok">デバイス内のみ</span>'):"")+
-    (S.setup_done&&S.authed?(S.model_ok?'<span class="badge ok">モデル接続OK</span>':'<span class="badge bad">モデル未接続</span>'):"");
+    (S.setup_done?(S.bind==="lan"?'<span class="badge warn">LAN</span>':'<span class="badge ok">デバイス内</span>'):"")+
+    (S.setup_done&&S.authed?(S.model_ok?'<span class="badge ok">接続OK</span>':'<span class="badge bad">未接続</span>'):"");
   if(!S.setup_done) return viewSetup();
   if(!S.authed) return viewLogin();
   viewDashboard();
@@ -1332,30 +1351,60 @@ function eventsHtml(events){
 }
 
 /* ---------- チャット ---------- */
+function reportHtml(report){
+  // 【判定】【結論】【根拠】【提案（要承認）】【不明点】形式を読みやすく整形
+  const sec={}; let cur=null;
+  for(const line of String(report).split("\n")){
+    const m=line.match(/^【(判定|結論|根拠|提案(?:（要承認）)?|不明点)】\s*(.*)$/);
+    if(m){cur=m[1].startsWith("提案")?"提案":m[1];sec[cur]=m[2]?[m[2]]:[];}
+    else if(cur) sec[cur].push(line);
+    else (sec._pre=sec._pre||[]).push(line);
+  }
+  if(!sec["結論"]&&!sec["根拠"]){ // 形式外は段落表示
+    return `<div class="ai-body">${String(report).split(/\n{2,}/).map(p=>`<p>${esc(p.trim())}</p>`).join("")}</div>`;
+  }
+  let h='<div class="ai-body">';
+  if(sec._pre&&sec._pre.join("").trim()) h+=`<p>${esc(sec._pre.join("\n").trim())}</p>`;
+  if(sec["結論"]) h+=`<p class="lead">${esc(sec["結論"].join("\n").trim())}</p>`;
+  if(sec["根拠"]&&sec["根拠"].join("").trim()){
+    const items=sec["根拠"].map(l=>l.trim()).filter(Boolean)
+      .map(l=>l.replace(/^[-・]\s*/,"").replace(/^`(.*)`$/,"$1"));
+    h+=`<h4>根拠</h4><ul>${items.map(i=>`<li><code>${esc(i)}</code></li>`).join("")}</ul>`;
+  }
+  if(sec["提案"]&&sec["提案"].join("").trim())
+    h+=`<h4>提案（要承認）</h4><p>${esc(sec["提案"].join("\n").trim())}</p>`;
+  if(sec["不明点"]&&sec["不明点"].join("").trim()&&sec["不明点"].join("").trim()!=="なし")
+    h+=`<h4>不明点</h4><p>${esc(sec["不明点"].join("\n").trim())}</p>`;
+  return h+"</div>";
+}
 function msgHtml(m){
   if(m.role==="user")
     return `<div class="msg user"><div class="col"><div class="bubble">${esc(m.text)}</div>
       <div class="meta">${esc(m.time||"")}</div></div></div>`;
   const running=m.status==="queued"||m.status==="running";
-  const steps=(m.steps||[]).length?
-    `<details class="steps" ${running?"open":""}><summary>調査ステップ ${m.steps.length}件</summary>
-     ${m.steps.map(s=>`<div class="step">${esc(s)}</div>`).join("")}</details>`:"";
+  const steps=(m.steps||[]);
   let body="";
-  if(m.text) body+=esc(m.text);
-  if(running) body+=`<span class="typing"><span class="spinner"></span>${m.status==="queued"?"順番待ち…":"調査中…（閉じても続きます）"}</span>`;
-  if(m.report) body+=`<div class="report">${esc(m.report)}</div>`;
-  return `<div class="msg assistant"><div class="col"><div class="bubble">
-    ${m.judgement?jbadge(m.judgement)+"<br>":""}${body}${steps}</div>
-    <div class="meta">${esc(m.time||"")}${running?" ・ 調査中":""}</div></div></div>`;
+  if(m.judgement) body+=jbadge(m.judgement);
+  if(m.text) body+=`<div class="ai-body"><p>${esc(m.text)}</p></div>`;
+  if(m.report) body+=reportHtml(m.report);
+  if(running){
+    const last=steps[steps.length-1];
+    body+=`<div class="typing"><span class="dot"></span>${m.status==="queued"?"順番待ち…":"調査中…"}${last?`<span style="font-size:12.5px">${esc(last)}</span>`:""}</div>`;
+  }else if(steps.length){
+    body+=`<details class="steps"><summary>調査ステップ ${steps.length}件</summary>
+     ${steps.map(s=>`<div class="step">${esc(s)}</div>`).join("")}</details>`;
+  }
+  return `<div class="msg assistant"><div class="col">${body}
+    <div class="meta">${esc(m.time||"")}</div></div></div>`;
 }
 async function tabChat(){
   $("#tabbody").innerHTML=`<div class="chatwrap">
-    <div class="chathead"><b>AIに聞く</b><span class="sub">読み取り専用で調べて報告します</span>
-      <button id="clear" class="sub">履歴を消す</button></div>
+    <div class="chathead"><button id="clear" class="sub">履歴を消す</button></div>
     <div id="chatlog"><div class="empty">読み込み中…</div></div>
-    <div class="err" id="err" style="padding:0 14px"></div>
-    <div class="chatbar"><input id="q" placeholder="メッセージを入力…" autocomplete="off">
-      <button id="ask">送信</button></div></div>`;
+    <div class="err" id="err"></div>
+    <div class="chatbar"><div class="composer">
+      <input id="q" placeholder="メッセージを入力" autocomplete="off">
+      <button id="ask" title="送信" aria-label="送信">↑</button></div></div></div>`;
   const log=$("#chatlog");
   const scrollBottom=()=>{log.scrollTop=log.scrollHeight;};
   let first=true;
@@ -1364,7 +1413,8 @@ async function tabChat(){
     const d=await api("/api/chat");
     const nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<120;
     log.innerHTML=d.messages.length?d.messages.map(msgHtml).join(""):
-      `<div class="empty">サーバーのことで気になることを聞いてください。
+      `<div class="empty"><div class="big">何を調べますか？</div>
+       サーバーのことで気になることを聞いてください。読み取り専用で調べて報告します。
        <div class="chips">
          <button data-q="ディスク容量は大丈夫？">ディスク容量は大丈夫？</button>
          <button data-q="SSH攻撃されてない？">SSH攻撃されてない？</button>
@@ -1413,7 +1463,7 @@ async function tabReports(){
   document.querySelectorAll("tr.clickable").forEach(tr=>tr.onclick=async()=>{
     const r=await api("/api/report?name="+encodeURIComponent(tr.dataset.f));
     $("#report").innerHTML=`<h3>${esc(r.time)} / ${esc(r.trigger)}</h3>
-      <p class="muted">質問: ${esc(r.question)}</p><pre>${esc(r.report)}</pre>
+      <p class="muted">質問: ${esc(r.question)}</p>${reportHtml(r.report)}
       <h3>使ったツール</h3><pre>${esc((r.tool_calls||[]).map(c=>c.name+" "+JSON.stringify(c.arguments)).join("\n")||"なし")}</pre>`;
     $("#report").scrollIntoView({behavior:"smooth"});
   });
