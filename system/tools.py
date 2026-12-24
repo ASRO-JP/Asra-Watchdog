@@ -44,19 +44,53 @@ def _int(v, lo, hi, default):
 
 
 # --- 実ツール（読み取り専用） ---
+def _no_journal_entries(out):
+    s = (out or "").strip()
+    return not s or s == "-- No entries --" or s.startswith("-- No entries --")
+
+
 def journal_tail(unit="system", lines=50):
     if not UNIT_RE.match(str(unit)):
         return "(invalid unit)"
     lines = _int(lines, 1, 200, 50)
     if unit == "system":
         return _run(["journalctl", "-n", str(lines), "--no-pager", "-o", "short-iso"])
-    return _run(["journalctl", "-u", str(unit), "-n", str(lines), "--no-pager", "-o", "short-iso"])
+    # user service（systemd --user）はシステム側 journal に出ない。
+    # システム側で見つからなければ --user 側も必ず見る
+    # （「Entriesがありません＝存在しない」と誤判定しないため）。
+    out, _ok = _run_raw(["journalctl", "-u", str(unit), "-n", str(lines),
+                         "--no-pager", "-o", "short-iso"])
+    if not _no_journal_entries(out):
+        return _clip("[system journal]\n" + out)
+    user_out, _user_ok = _run_raw(
+        ["journalctl", "--user", "-u", str(unit), "-n", str(lines),
+         "--no-pager", "-o", "short-iso"])
+    if not _no_journal_entries(user_out):
+        return _clip("[user journal (journalctl --user)]\n" + user_out)
+    return (f"(journal entries not found for {unit}: "
+            "system / --user どちらにもありません)")
+
+
+def _unit_not_found(out):
+    s = out or ""
+    return ("could not be found" in s or "not-found" in s
+            or "Unit " in s and "not found" in s)
 
 
 def service_status(unit):
     if not UNIT_RE.match(str(unit)):
         return "(invalid unit)"
-    return _run(["systemctl", "status", str(unit), "--no-pager", "-l"])
+    out, _ok = _run_raw(["systemctl", "status", str(unit), "--no-pager", "-l"])
+    # inactive/failed は終了コードが非0でも有用な出力なのでそのまま返す。
+    # 「見つからない」時だけ user service として --user 側も見る。
+    if out.strip() and not _unit_not_found(out):
+        return _clip("[system service]\n" + out)
+    user_out, _user_ok = _run_raw(
+        ["systemctl", "--user", "status", str(unit), "--no-pager", "-l"])
+    if user_out.strip() and not _unit_not_found(user_out):
+        return _clip("[user service (systemctl --user)]\n" + user_out)
+    return _clip(f"(unit not found: {unit} — system / --user どちらにもありません)\n"
+                 + (out or "") + ("\n" + user_out if user_out else ""))
 
 
 def nginx_error_tail(lines=50):

@@ -134,6 +134,22 @@ def main():
         assert code == 400, (code, d)
         print("ok: 定期チェック/通知/深掘り/常駐の設定保存と検証")
 
+        # 再検知クールダウン: 既定6時間、設定で変更可、不正値は拒否
+        code, state, _ = req("/api/state", cookie=cookie)
+        assert state["detection_cooldown_min"] == 360, state
+        assert state["ignored_detections"] == [], state
+        code, d, _ = req("/api/settings", {"detection_cooldown_min": 60},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200, (code, d)
+        code, state, _ = req("/api/state", cookie=cookie)
+        assert state["detection_cooldown_min"] == 60, state
+        with open(env["ASRA_CONFIG"], encoding="utf-8") as f:
+            assert json.load(f)["detection_cooldown_min"] == 60
+        code, d, _ = req("/api/settings", {"detection_cooldown_min": 30},
+                         cookie=cookie, csrf=csrf)
+        assert code == 400, (code, d)
+        print("ok: 再検知クールダウン（既定6時間/変更可/不正値拒否）")
+
         # モデル切替（DL済みならサイトから切り替えられ config に残る）
         code, d, _ = req("/api/model-status", cookie=cookie)
         assert code == 200 and d["models"]["q8"]["ready"], (code, d)
@@ -175,6 +191,11 @@ def main():
         assert "bootRetry" in page and "今すぐ再試行" in page
         assert "chat-retry" in page and "data-load-error" in page
         assert "自動で再試行中" in page
+        # 検知ごとの「無視する」ボタンと設定タブの解除/間隔
+        assert "data-ignore" in page and "無視する" in page
+        assert "/api/detection/ignore" in page
+        assert "data-unignore" in page and "解除する" in page
+        assert 'id="cooldown"' in page and "6時間（おすすめ）" in page
         code, d, _ = req("/api/job/cancel", {"job_id": "no-such-job"},
                          cookie=cookie, csrf=csrf)
         assert code == 200 and d["ok"] is False, (code, d)
@@ -268,6 +289,18 @@ def main():
             time.sleep(1.0)
             req("/api/settings", {"deep_dive": False, "check_interval_min": 0},
                 base=base2)
+            # 無視リストに入れたサービスは、クールダウンと関係なく検知しない
+            code, d, _ = req("/api/detection/ignore",
+                             {"signature": "service_fail:noisy.service",
+                              "label": "noisy.service",
+                              "trigger": "service_fail"}, base=base2)
+            assert code == 200 and d["ok"], (code, d)
+            code, state, _ = req("/api/state", base=base2)
+            assert [i["label"] for i in state["ignored_detections"]] == \
+                ["noisy.service"], state
+            with open(env2["ASRA_CONFIG"], encoding="utf-8") as f:
+                assert json.load(f)["ignored_detections"][0]["signature"] == \
+                    "service_fail:noisy.service"
             # 未設定では監視開始できず検知もしない
             code, d, _ = req("/api/watch", {"action": "start"}, base=base2)
             assert d["ok"] is False, (code, d)
@@ -278,17 +311,48 @@ def main():
             with open(log2, "a", encoding="utf-8") as f:
                 f.write("systemd[1]: cron.service: Main process exited, "
                         "code=exited, status=0/SUCCESS\n")
+                # 無視済みサービスが本当に失敗しても検知しない
+                f.write("systemd[1]: noisy.service: Failed to start.\n")
+                # user service の失敗行も検知する（systemd[1558]）
+                f.write("systemd[1558]: userapp.service: Main process "
+                        "exited, code=exited, status=1/FAILURE\n")
             time.sleep(1.5)
             code, d, _ = req("/api/reports", base=base2)
-            assert d["events"] == [], d["events"]  # 正常終了は検知しない
+            # 正常終了と無視済みは検知せず、user service だけ検知する
+            assert len(d["events"]) == 1, d["events"]
+            assert d["events"][0]["label"] == "userapp.service", d["events"]
+            assert "--user" in d["events"][0]["question"], d["events"]
             with open(log2, "a", encoding="utf-8") as f:
                 f.write("systemd[1]: myapp.service: Main process exited, "
                         "code=killed, status=9/KILL\n")
             time.sleep(1.5)
             code, d, _ = req("/api/reports", base=base2)
-            assert len(d["events"]) == 1, d["events"]
+            assert len(d["events"]) == 2, d["events"]
             assert "myapp.service" in d["events"][0]["question"]
             assert "app-api" not in d["events"][0]["question"]
+            # 検知メッセージには無視ボタン用の情報が付き、message_id で無視できる
+            code, d, _ = req("/api/chat", base=base2)
+            det = [m for m in d["messages"]
+                   if m.get("detection_label") == "myapp.service"]
+            assert det and det[0]["detection_signature"] == \
+                "service_fail:myapp.service", d["messages"]
+            assert det[0]["detection_ignored"] is False, det
+            code, d, _ = req("/api/detection/ignore",
+                             {"message_id": det[0]["id"]}, base=base2)
+            assert code == 200 and d["ok"], (code, d)
+            code, d, _ = req("/api/chat", base=base2)
+            det = [m for m in d["messages"]
+                   if m.get("detection_label") == "myapp.service"]
+            assert det[0]["detection_ignored"] is True, det
+            # 設定タブ相当の解除もできる（解除後もクールダウン中は再検知しない）
+            code, d, _ = req("/api/detection/unignore",
+                             {"signature": "service_fail:myapp.service"},
+                             base=base2)
+            assert code == 200 and d["ok"], (code, d)
+            code, state, _ = req("/api/state", base=base2)
+            assert [i["label"] for i in state["ignored_detections"]] == \
+                ["noisy.service"], state
+            print("ok: 検知ごとの無視（保存/表示/解除）")
             # 同じ検知の繰り返し＋監視再起動でも重複しない
             with open(log2, "a", encoding="utf-8") as f:
                 f.write("systemd[1]: myapp.service: Failed with result "
@@ -301,7 +365,7 @@ def main():
                 f.write("systemd[1]: myapp.service: Failed to start.\n")
             time.sleep(1.5)
             code, d, _ = req("/api/reports", base=base2)
-            assert len(d["events"]) == 1, d["events"]
+            assert len(d["events"]) == 2, d["events"]
             # 監視対象を空にしたら即停止し、以降は検知しない
             req("/api/settings", {"watch_logs": []}, base=base2)
             code, state, _ = req("/api/state", base=base2)
@@ -310,8 +374,9 @@ def main():
                 f.write("systemd[1]: other.service: Failed to start.\n")
             time.sleep(1.5)
             code, d, _ = req("/api/reports", base=base2)
-            assert len(d["events"]) == 1, d["events"]
-            print("ok: 通常監視（正常終了で誤発火なし/根拠行/繰り返し抑制/未設定で停止）")
+            assert len(d["events"]) == 2, d["events"]
+            print("ok: 通常監視（正常終了で誤発火なし/無視済みは検知しない/"
+                  "user service検知/繰り返し抑制/未設定で停止）")
         finally:
             proc2.terminate()
 

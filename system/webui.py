@@ -45,8 +45,9 @@ from urllib.parse import urlparse, parse_qs
 
 from agent import InvestigationCancelled, LlamaClient, clean_report, investigate
 from tools import ToolBox
-from watcher import (PATTERNS, COOLDOWN_SEC, detection_question,
-                     detection_signature, save_report, REPORTS)
+from watcher import (PATTERNS, COOLDOWN_SEC, detection_label,
+                     detection_question, detection_signature, detection_unit,
+                     save_report, REPORTS)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("ASRA_CONFIG", os.path.join(HERE, "config.json"))
@@ -62,12 +63,18 @@ MODELS = {
 HF_BASE = os.environ.get(
     "ASRA_HF_BASE", "https://huggingface.co/ASRA-JP/Asra-Watchdog/resolve/main")
 CHECK_INTERVALS = (0, 1, 5, 15, 30, 60)
+# 同じ検知（同じサービス）の再検知クールダウン候補（分）
+DETECTION_COOLDOWNS_MIN = (10, 60, 360, 1440)
 # 定期チェック/通知/深掘りの既定値（config.json に無い旧設定にも適用）
 SETTING_DEFAULTS = {
     "check_interval_min": 15,   # 何分に1回チェックするか（0=しない）
     "report_mode": "anomaly",   # always=毎回結果を送る / anomaly=異常時だけ
     "deep_dive": True,          # 異常時に原因まで探しに行くか
     "daemon": True,             # ターミナルを閉じても常駐するか（start.sh が参照）
+    # 同じサービスの再検知間隔。既知の壊れたサービスが何十万回も
+    # 再起動して検知を積み上げないよう既定6時間（無視ボタンも併用可）
+    "detection_cooldown_min": COOLDOWN_SEC // 60,
+    "ignored_detections": [],   # [{signature,label,trigger,created}]
 }
 MODEL_DIR = os.environ.get("ASRA_MODEL_DIR", os.path.join(os.path.dirname(HERE), "model"))
 REPORT_NAME_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9_-]+\.json$")
@@ -180,6 +187,50 @@ def existing_log_candidates():
     return [p for p in DEFAULT_LOG_CANDIDATES if os.path.isfile(p)]
 
 
+# ---------------------------------------------------------------- 無視リスト
+def normalize_ignored(value):
+    """config の ignored_detections を [{signature,label,trigger,created}] に揃える。"""
+    out, seen = [], set()
+    if not isinstance(value, list):
+        return out
+    for item in value:
+        if isinstance(item, str):
+            item = {"signature": item}
+        if not isinstance(item, dict):
+            continue
+        sig = str(item.get("signature") or "").strip()[:300]
+        if not sig or sig in seen:
+            continue
+        seen.add(sig)
+        out.append({
+            "signature": sig,
+            "label": str(item.get("label") or sig.split(":", 1)[-1])[:120],
+            "trigger": str(item.get("trigger") or sig.split(":", 1)[0])[:60],
+            "created": str(item.get("created") or "")[:40],
+        })
+    return out[:200]
+
+
+_DETECTION_TEXT_RE = re.compile(r"^検知:\s*([A-Za-z0-9_]+)\b")
+
+
+def detection_info_from_text(text):
+    """旧バージョンの検知メッセージから (signature, label, trigger) を復元する。
+
+    更新前に積まれた検知にも「無視する」ボタンを出すため。
+    サービス名が取れない検知は署名を特定できないので None。
+    """
+    text = str(text or "")
+    m = _DETECTION_TEXT_RE.match(text)
+    if not m:
+        return None
+    trigger = m.group(1)
+    unit = detection_unit(text)
+    if not unit:
+        return None
+    return f"{trigger}:{unit}", unit, trigger
+
+
 # ---------------------------------------------------------------- state
 class App:
     def __init__(self, demo_override=False, initial_port=DEFAULT_PORT):
@@ -258,6 +309,16 @@ class App:
         # 進行中ジョブの最新ステップ/状態を履歴に重ねて返す
         with self.chat_lock:
             out = [dict(m) for m in self.chat]
+        ignored = {i["signature"] for i in self.ignored_detections()}
+        for m in out:
+            if not m.get("detection_signature"):
+                info = detection_info_from_text(m.get("text"))
+                if info:
+                    (m["detection_signature"], m["detection_label"],
+                     m["detection_trigger"]) = info
+            if m.get("detection_signature"):
+                m["detection_ignored"] = \
+                    m["detection_signature"] in ignored
         for m in out:
             job = self.jobs.get(m.get("job_id") or "")
             if job and m.get("status") in ("queued", "running", "cancelled"):
@@ -291,6 +352,58 @@ class App:
             self._health_cache = (now, ok)
         return self._health_cache[1]
 
+    # 発火記録の保持期間。クールダウン設定を後から長くしても
+    # 記録が先に消えて再発火しないよう、設定上限より長く残す。
+    WATCH_STATE_RETENTION_SEC = 7 * 24 * 3600
+
+    def cooldown_sec(self):
+        try:
+            minutes = int(self.setting("detection_cooldown_min"))
+        except (TypeError, ValueError):
+            minutes = COOLDOWN_SEC // 60
+        if minutes not in DETECTION_COOLDOWNS_MIN:
+            minutes = COOLDOWN_SEC // 60
+        return minutes * 60
+
+    def ignored_detections(self):
+        return normalize_ignored((self.config or {}).get("ignored_detections"))
+
+    def is_ignored(self, signature):
+        return any(i["signature"] == signature
+                   for i in self.ignored_detections())
+
+    def ignore_detection(self, signature, label=None, trigger=None):
+        """この検知（サービス）を今後検知しない。config に保存する。"""
+        signature = str(signature or "").strip()[:300]
+        if not signature or ":" not in signature:
+            return False
+        items = self.ignored_detections()
+        if any(i["signature"] == signature for i in items):
+            return True
+        items.append({
+            "signature": signature,
+            "label": str(label or signature.split(":", 1)[-1])[:120],
+            "trigger": str(trigger or signature.split(":", 1)[0])[:60],
+            "created": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        })
+        if self.config is None:
+            self.config = {}
+        self.config["ignored_detections"] = items
+        save_config(self.config)
+        return True
+
+    def unignore_detection(self, signature):
+        signature = str(signature or "").strip()
+        items = [i for i in self.ignored_detections()
+                 if i["signature"] != signature]
+        if len(items) == len(self.ignored_detections()):
+            return False
+        if self.config is None:
+            self.config = {}
+        self.config["ignored_detections"] = items
+        save_config(self.config)
+        return True
+
     def _load_watch_state(self):
         try:
             with open(WATCH_STATE_PATH, encoding="utf-8") as f:
@@ -300,24 +413,27 @@ class App:
                 now = time.time()
                 return {str(k): float(v) for k, v in fired.items()
                         if isinstance(v, (int, float))
-                        and now - float(v) <= COOLDOWN_SEC}
+                        and now - float(v) <= self.WATCH_STATE_RETENTION_SEC}
         except (OSError, json.JSONDecodeError, ValueError):
             pass
         return {}
 
     def claim_detection(self, signature, now=None):
-        """クールダウン中なら False。発火を記録（永続化）して True。
+        """クールダウン中/無視中なら False。発火を記録（永続化）して True。
 
         メモリ内だけだと再起動・更新のたびに同じ検知が再発火するので、
         watch_state.json に残してプロセスをまたいで抑制する。
+        間隔は設定 detection_cooldown_min（既定6時間）。
         """
+        if self.is_ignored(signature):
+            return False
         now = time.time() if now is None else now
         with self._watch_state_lock:
-            if now - self.last_fired.get(signature, 0) <= COOLDOWN_SEC:
+            if now - self.last_fired.get(signature, 0) <= self.cooldown_sec():
                 return False
             self.last_fired[signature] = now
             self.last_fired = {k: v for k, v in self.last_fired.items()
-                               if now - v <= COOLDOWN_SEC}
+                               if now - v <= self.WATCH_STATE_RETENTION_SEC}
             try:
                 tmp = WATCH_STATE_PATH + ".tmp"
                 with open(tmp, "w", encoding="utf-8") as f:
@@ -682,10 +798,16 @@ class App:
                             dq.popleft()
                         if len(dq) < thresh:
                             continue
+                        signature = detection_signature(name, line)
+                        label = detection_label(name, line)
+                        # 「無視する」済みの検知（サービス）は出さない
+                        if self.is_ignored(signature):
+                            dq.clear()
+                            continue
                         # 同じ検知（同じサービス/同じ内容）はクールダウン中
-                        # 再発火させない。再起動をまたいでも効く永続クールダウン。
-                        if not self.claim_detection(
-                                detection_signature(name, line), now):
+                        # （既定6時間、設定可）再発火させない。
+                        # 再起動をまたいでも効く永続クールダウン。
+                        if not self.claim_detection(signature, now):
                             dq.clear()
                             continue
                         # 同じ検知の調査が進行中なら重ねて始めない
@@ -698,7 +820,9 @@ class App:
                             name, question, line, log_path)
                         self.events.appendleft({
                             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            "trigger": name, "question": question})
+                            "trigger": name, "question": question,
+                            "signature": signature, "label": label,
+                            "ignored": False})
                         if not self.setting("deep_dive"):
                             # 原因調査モードOFF: 検知だけ知らせて調べに行かない
                             self.chat_add({
@@ -710,6 +834,9 @@ class App:
                                 "status": "done", "steps": [],
                                 "judgement": None, "report": None,
                                 "job_id": None,
+                                "detection_signature": signature,
+                                "detection_label": label,
+                                "detection_trigger": name,
                                 "time": datetime.now().strftime("%H:%M")})
                             continue
                         msg = self.chat_add({
@@ -717,6 +844,9 @@ class App:
                             "text": f"検知: {name}\n{question}", "status": "queued",
                             "steps": [], "judgement": None, "report": None,
                             "job_id": None,
+                            "detection_signature": signature,
+                            "detection_label": label,
+                            "detection_trigger": name,
                             "time": datetime.now().strftime("%H:%M")})
                         job = self.start_job(name, question, chat_msg_id=msg["id"])
                         self.chat_update(msg["id"], job_id=job["id"])
@@ -823,8 +953,9 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/reports":
             if not self.authed():
                 return self.send_json({"error": "unauthorized"}, 401)
-            self.send_json({"reports": APP.list_reports(),
-                            "events": list(APP.events)})
+            events = [dict(e, ignored=APP.is_ignored(e.get("signature") or ""))
+                      for e in APP.events]
+            self.send_json({"reports": APP.list_reports(), "events": events})
         elif u.path == "/api/report":
             if not self.authed():
                 return self.send_json({"error": "unauthorized"}, 401)
@@ -860,6 +991,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/job/cancel": self.api_job_cancel,
             "/api/chat/clear": self.api_chat_clear,
             "/api/watch": self.api_watch,
+            "/api/detection/ignore": self.api_detection_ignore,
+            "/api/detection/unignore": self.api_detection_unignore,
             "/api/settings": self.api_settings,
             "/api/model": self.api_model,
             "/api/demo/inject": self.api_demo_inject,
@@ -893,6 +1026,8 @@ class Handler(BaseHTTPRequestHandler):
             "report_mode": APP.setting("report_mode"),
             "deep_dive": bool(APP.setting("deep_dive")),
             "daemon": bool(APP.setting("daemon")),
+            "detection_cooldown_min": APP.cooldown_sec() // 60,
+            "ignored_detections": APP.ignored_detections(),
             "next_check_in_sec": (max(0, int(APP.next_check_at - time.time()))
                                   if APP.next_check_at else None),
             "last_check_at": (datetime.fromtimestamp(APP.last_check_at)
@@ -1066,6 +1201,33 @@ class Handler(BaseHTTPRequestHandler):
             APP.stop_watcher()
             self.send_json({"ok": True, "message": "監視を停止しました"})
 
+    def api_detection_ignore(self, data):
+        signature = str(data.get("signature") or "").strip()
+        label = data.get("label")
+        trigger = data.get("trigger")
+        if not signature and data.get("message_id"):
+            for m in APP.chat_view():
+                if m.get("id") == data["message_id"]:
+                    signature = m.get("detection_signature") or ""
+                    label = label or m.get("detection_label")
+                    trigger = trigger or m.get("detection_trigger")
+                    break
+        if not APP.ignore_detection(signature, label, trigger):
+            return self.send_json(
+                {"ok": False, "message": "無視する検知を特定できませんでした"})
+        shown = label or signature.split(":", 1)[-1]
+        self.send_json({"ok": True,
+                        "message": f"{shown} は今後検知しません（設定タブで解除できます）",
+                        "ignored_detections": APP.ignored_detections()})
+
+    def api_detection_unignore(self, data):
+        signature = str(data.get("signature") or "").strip()
+        if not APP.unignore_detection(signature):
+            return self.send_json(
+                {"ok": False, "message": "無視リストにありません"})
+        self.send_json({"ok": True, "message": "無視を解除しました",
+                        "ignored_detections": APP.ignored_detections()})
+
     def api_settings(self, data):
         cfg = APP.config
         if "watch_logs" in data:
@@ -1093,6 +1255,16 @@ class Handler(BaseHTTPRequestHandler):
             cfg["deep_dive"] = bool(data["deep_dive"])
         if "daemon" in data:
             cfg["daemon"] = bool(data["daemon"])
+        if "detection_cooldown_min" in data:
+            try:
+                cooldown = int(data["detection_cooldown_min"])
+            except (TypeError, ValueError):
+                cooldown = -1
+            if cooldown not in DETECTION_COOLDOWNS_MIN:
+                return self.send_json(
+                    {"error": "再検知の間隔は 10分/1時間/6時間/24時間 から選んでください"},
+                    400)
+            cfg["detection_cooldown_min"] = cooldown
         if data.get("new_password"):
             if len(data["new_password"]) < 6:
                 return self.send_json({"error": "パスワードは6文字以上"}, 400)
@@ -1295,6 +1467,7 @@ margin-right:7px;animation:pulse 2s infinite;vertical-align:1px}
 .chathead{display:flex;align-items:center;justify-content:flex-end;padding:8px 2px;border-bottom:1px solid var(--line);flex:none}
 .chathead button{padding:5px 12px;font-size:12.5px;font-weight:500;color:var(--muted)}
 button.stop-btn{padding:5px 14px;font-size:13px;font-weight:600;color:var(--text)}
+button.ignore-btn{padding:5px 14px;font-size:13px;font-weight:500;color:var(--muted)}
 #chatlog{flex:1 1 auto;overflow-y:auto;padding:18px 2px 12px;min-height:0;overscroll-behavior:contain;
 -webkit-overflow-scrolling:touch;touch-action:pan-y}
 .msg{display:flex;margin:0;padding:20px 2px;border-bottom:1px solid var(--line)}
@@ -1375,6 +1548,20 @@ async function api(path,opt={}){
 }
 const post=(p,b,timeout)=>api(p,{method:"POST",body:JSON.stringify(b||{}),timeout});
 const jbadge=j=>j?`<span class="jbadge j-${esc(j)}">${esc(j)}</span>`:"";
+function bindIgnoreButtons(root,after){
+  (root||document).querySelectorAll("[data-ignore]").forEach(b=>{
+    if(b._boundIgnore) return; b._boundIgnore=true;
+    b.onclick=async()=>{
+      b.disabled=true; b.textContent="無視中…";
+      try{
+        const r=await post("/api/detection/ignore",
+          {signature:b.dataset.ignore,label:b.dataset.label,trigger:b.dataset.trigger});
+        if(S) S.ignored_detections=r.ignored_detections||S.ignored_detections;
+      }catch(e){ b.disabled=false; b.textContent="無視する"; alert(e.message); return; }
+      if(after) await after();
+    };
+  });
+}
 
 async function boot(){
   S=await api("/api/state"); csrf=S.csrf;
@@ -1503,6 +1690,7 @@ async function tabStatus(){
    <tr><td>モード</td><td>${S.demo?"デモ（疑似ホスト）":"実ホスト"}</td></tr>
    <tr><td>定期チェック</td><td>${S.check_interval_min?`${S.check_interval_min}分に1回（${S.report_mode==="always"?"毎回結果を送る":"異常時だけ送る"}）${S.next_check_in_sec!=null?` / 次回まで約${Math.ceil(S.next_check_in_sec/60)}分`:""}`:"しない"}</td></tr>
    <tr><td>原因調査</td><td>${S.deep_dive?"異常時に原因まで調べる":"検知だけ知らせる"}</td></tr>
+   <tr><td>再検知の間隔</td><td>同じサービスは${(S.detection_cooldown_min??360)>=60?((S.detection_cooldown_min??360)/60+"時間"):(S.detection_cooldown_min+"分")}あける${(S.ignored_detections||[]).length?` / 無視中: ${S.ignored_detections.map(i=>esc(i.label)).join(", ")}`:""}</td></tr>
    <tr><td>直近の判定</td><td>${last?`${jbadge(last.judgement)} ${esc(last.question)}`:"まだ報告はありません"}</td></tr>
   </table>
   <div class="row" style="margin-top:14px">
@@ -1512,6 +1700,7 @@ async function tabStatus(){
   </div><div class="err" id="err"></div><p class="muted" id="msg"></p></div>
   <div class="card"><h2>最近の検知</h2>${eventsHtml(d.events)}</div>`;
   const gc=$("#go-chat"); if(gc) gc.onclick=()=>{tab="chat";viewDashboard();};
+  bindIgnoreButtons($("#tabbody"),tabStatus);
   document.querySelectorAll("[data-cancel]").forEach(b=>b.onclick=async()=>{
     b.disabled=true; b.textContent="停止中…";
     try{await post("/api/job/cancel",{job_id:b.dataset.cancel});}catch(e){}
@@ -1531,8 +1720,11 @@ async function tabStatus(){
 }
 function eventsHtml(events){
   if(!events||!events.length) return '<p class="muted">検知はまだありません</p>';
-  return "<table><tr><th>時刻</th><th>検知</th><th>内容</th></tr>"+
-    events.map(e=>`<tr><td>${esc(e.time)}</td><td>${esc(e.trigger)}</td><td>${esc(e.question)}</td></tr>`).join("")+"</table>";
+  return "<table><tr><th>時刻</th><th>検知</th><th>内容</th><th></th></tr>"+
+    events.map(e=>`<tr><td>${esc(e.time)}</td><td>${esc(e.trigger)}</td><td>${esc(e.question)}</td>
+      <td>${e.signature?(e.ignored?'<span class="muted">無視中</span>'
+        :`<button class="sub ignore-btn" data-ignore="${esc(e.signature)}"
+           data-label="${esc(e.label||e.signature)}" data-trigger="${esc(e.trigger)}">無視する</button>`):""}</td></tr>`).join("")+"</table>";
 }
 
 /* ---------- チャット ---------- */
@@ -1579,6 +1771,15 @@ function msgHtml(m){
   }else if(steps.length){
     body+=`<details class="steps"><summary>調査ステップ ${steps.length}件</summary>
      ${steps.map(s=>`<div class="step">${esc(s)}</div>`).join("")}</details>`;
+  }
+  if(m.detection_signature){
+    const label=m.detection_label||m.detection_signature;
+    body+=m.detection_ignored
+      ?`<p class="muted" style="margin-top:10px">無視中: ${esc(label)}（今後検知しません。設定タブで解除できます）</p>`
+      :`<div class="row" style="margin-top:10px">
+         <button class="sub ignore-btn" data-ignore="${esc(m.detection_signature)}"
+           data-label="${esc(label)}" data-trigger="${esc(m.detection_trigger||"")}">無視する</button>
+         <span class="muted">押すと ${esc(label)} は今後検知しません</span></div>`;
   }
   return `<div class="msg assistant${running?" running":""}" data-mid="${esc(m.id||"")}"><div class="col">${body}
     <div class="meta">${esc(m.time||"")}</div></div></div>`;
@@ -1643,6 +1844,7 @@ async function tabChat(){
           await render().catch(()=>{});
         };
       });
+      bindIgnoreButtons(log,()=>render().catch(()=>{}));
     }
     // スクロール位置を維持。最下部付近にいた時だけ追従する
     if(first) scrollBottom();
@@ -1718,6 +1920,7 @@ async function tabReports(){
    <td>${esc(r.trigger)}</td><td>${esc(r.question)}</td></tr>`).join("")}</table>`
    :'<p class="muted">報告はまだありません</p>'}
   <div id="report"></div></div>`;
+  bindIgnoreButtons($("#tabbody"),tabReports);
   document.querySelectorAll("tr.clickable").forEach(tr=>tr.onclick=async()=>{
     const r=await api("/api/report?name="+encodeURIComponent(tr.dataset.f));
     $("#report").innerHTML=`<h3>${esc(r.time)} / ${esc(r.trigger)}</h3>
@@ -1746,6 +1949,23 @@ function tabSettings(){
   異常があったら原因まで探しに行く（OFFだと検知だけ知らせます）</label>
   <label><input type="checkbox" id="daemon" style="width:auto" ${S.daemon?"checked":""}>
   ターミナルを閉じても常駐する（次回起動時から。start.sh がこの設定を見ます）</label>
+
+  <h3>検知の間隔と無視リスト</h3>
+  <label>同じサービスを再び検知するまでの間隔</label>
+  <select id="cooldown">
+    ${[[10,"10分"],[60,"1時間"],[360,"6時間（おすすめ）"],[1440,"24時間"]]
+      .map(([v,t])=>`<option value="${v}" ${v===(S.detection_cooldown_min??360)?"selected":""}>${t}</option>`).join("")}
+  </select>
+  <p class="muted">既知の壊れたサービスが再起動を繰り返しても、この間隔の間は再検知しません。
+  完全に止めたいものは検知メッセージの「無視する」を押してください。</p>
+  <label>無視中の検知（今後検知しないもの）</label>
+  <div id="ignored-box">
+  ${(S.ignored_detections||[]).length
+    ? S.ignored_detections.map(i=>`<div class="row" style="justify-content:space-between;border-bottom:1px solid var(--line);padding:8px 0">
+        <span>${esc(i.label)} <span class="muted">${esc(i.trigger)}${i.created?" / "+esc(i.created)+" から":""}</span></span>
+        <button class="sub" data-unignore="${esc(i.signature)}">解除する</button></div>`).join("")
+    : '<p class="muted">ありません</p>'}
+  </div>
 
   <h3>モデル</h3>
   <div id="model-box"><p class="muted">確認中…</p></div>
@@ -1788,6 +2008,14 @@ function tabSettings(){
     }catch(e){box.innerHTML='<p class="err">'+esc(e.message)+"</p>";}
   };
   renderModels();
+  document.querySelectorAll("[data-unignore]").forEach(b=>b.onclick=async()=>{
+    b.disabled=true; b.textContent="解除中…";
+    try{
+      const r=await post("/api/detection/unignore",{signature:b.dataset.unignore});
+      S.ignored_detections=r.ignored_detections||[];
+      tabSettings();
+    }catch(e){$("#err").textContent=e.message;b.disabled=false;b.textContent="解除する";}
+  });
   $("#save").onclick=async()=>{
     try{
       const r=await post("/api/settings",{demo:$("#demo").checked,
@@ -1795,6 +2023,7 @@ function tabSettings(){
         report_mode:$("#report-mode").value,
         deep_dive:$("#deep").checked,
         daemon:$("#daemon").checked,
+        detection_cooldown_min:+$("#cooldown").value,
         watch_logs:$("#logs").value.split("\n").map(s=>s.trim()).filter(Boolean),
         new_password:$("#newpw").value});
       $("#msg").textContent=r.message; setTimeout(boot,1000);
