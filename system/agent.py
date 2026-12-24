@@ -7,15 +7,40 @@
 画面・保存用に返す報告からは think/tool_call/tool_response 等の生タグを必ず除去する。
 ステップ上限に達しても最後のツール結果をそのまま返さず、最終報告を強制生成する。
 モデルがそれでも形式を守れない場合は、ツール結果から決定的に報告を組み立てる。
+
+コンテキスト対策（llama-server の ctx 超過で HTTP 400 にならないため）:
+- ツール結果は1件2000字程度に切り詰めてから履歴へ入れる。
+- 送信前に履歴全体の推定トークン数を予算内へ圧縮する
+  （古い think の除去、古いツール結果の要約・省略）。
+- それでも 400 になったら、履歴を大幅に削って1回だけリトライし、
+  駄目なら生エラーを出さず決定的フォールバック報告を返す。
 """
 import json
 import re
 import threading
+import urllib.error
 import urllib.request
 
 
 class InvestigationCancelled(Exception):
     """ユーザーが停止ボタンを押した。"""
+
+
+class ModelRequestError(Exception):
+    """llama-server へのリクエスト失敗（status に HTTP コード）。"""
+
+    def __init__(self, status=None):
+        super().__init__(f"model request failed (status={status})")
+        self.status = status
+
+
+# ツール結果1件の上限（字）。tools.py 側の4000字よりさらに絞る。
+TOOL_RESULT_MAX_CHARS = 2000
+# 送信プロンプトの推定トークン予算。serve.sh の ctx 8192 から
+# 生成分（max_tokens 700）と余裕を引いた値。
+PROMPT_TOKEN_BUDGET = 5600
+# 400 リトライ時の予算。旧 ctx 4096 のサーバーでも通る大きさ。
+RETRY_TOKEN_BUDGET = 2400
 
 
 def _check_cancelled(cancel_event):
@@ -97,6 +122,112 @@ def _sanitize_args(name, args):
     return {k: v for k, v in args.items() if k in allowed}
 
 
+def clip_tool_result(result, limit=TOOL_RESULT_MAX_CHARS):
+    """ツール結果を limit 字程度に切り詰める（先頭と末尾を残す）。
+
+    先頭には要約行（listening_ports の process= 等）、末尾には直近の
+    ログ行が来ることが多いので、両端を残して真ん中を省略する。
+    """
+    text = str(result or "")
+    if len(text) <= limit:
+        return text
+    head = limit * 3 // 5
+    tail = limit - head
+    omitted = len(text) - head - tail
+    return (text[:head]
+            + f"\n…（中略: {omitted}字省略）…\n"
+            + text[-tail:])
+
+
+def _estimate_tokens(text):
+    """トークン数の粗い推定。日本語等は1字≒1トークン、ASCIIは4字≒1。"""
+    text = str(text or "")
+    wide = sum(1 for ch in text if ord(ch) > 0x2E7F)
+    return wide + (len(text) - wide) // 4 + 1
+
+
+def _messages_tokens(messages):
+    return sum(_estimate_tokens(m.get("content")) + 8 for m in messages)
+
+
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.S | re.I)
+
+
+def _shorten_tool_response(content, limit):
+    inner = re.sub(r"</?tool_response>", "", str(content or "")).strip()
+    if len(inner) <= limit:
+        return content
+    return ("<tool_response>\n" + clip_tool_result(inner, limit)
+            + "\n</tool_response>")
+
+
+def compact_messages(messages, token_budget=PROMPT_TOKEN_BUDGET):
+    """送信前に履歴を予算内へ圧縮したコピーを返す（元の履歴は変えない）。
+
+    1. 過去の assistant メッセージから think を落とす（結論に不要で長い）。
+    2. 古いツール結果から順に短くする（最新2件はなるべく残す）。
+    3. それでも超える場合は古いツール結果をほぼ消し、最後に最新も削る。
+    system と最初の質問は残す。
+    """
+    msgs = [dict(m) for m in messages]
+    # 1. think 除去（最後の assistant も含め、送信分は全て落としてよい）
+    for m in msgs:
+        if m.get("role") == "assistant":
+            m["content"] = _THINK_BLOCK_RE.sub("", str(m.get("content") or "")).strip()
+    if _messages_tokens(msgs) <= token_budget:
+        return msgs
+    tool_idx = [i for i, m in enumerate(msgs)
+                if m.get("role") == "user"
+                and "<tool_response>" in str(m.get("content") or "")]
+    # 2. 古い順に段階的に短くする（最新2件は後回し）
+    for limit in (800, 400, 160):
+        for i in tool_idx[:-2] if len(tool_idx) > 2 else []:
+            msgs[i]["content"] = _shorten_tool_response(msgs[i]["content"], limit)
+            if _messages_tokens(msgs) <= token_budget:
+                return msgs
+    # 3. 最新2件も削る
+    for limit in (1000, 600, 300, 120):
+        for i in tool_idx:
+            msgs[i]["content"] = _shorten_tool_response(msgs[i]["content"], limit)
+            if _messages_tokens(msgs) <= token_budget:
+                return msgs
+    # 4. それでも超える場合は古い assistant 応答を短いプレースホルダに
+    for i, m in enumerate(msgs):
+        if i < 2 or m.get("role") != "assistant":
+            continue
+        if len(str(m.get("content") or "")) > 200:
+            m["content"] = str(m["content"])[:200] + "…（省略）"
+            if _messages_tokens(msgs) <= token_budget:
+                return msgs
+    return msgs
+
+
+def _is_context_error(exc):
+    """llama-server の ctx 超過等、履歴を削れば通る可能性のある 400 か。"""
+    if getattr(exc, "status", None) == 400:
+        return True
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 400:
+        return True
+    s = str(exc)
+    return "400" in s and ("Bad Request" in s or "context" in s.lower()
+                            or "too long" in s.lower() or "exceed" in s.lower())
+
+
+def _chat_with_retry(client, messages, cancel_event=None):
+    """圧縮して送信し、400 なら履歴を大幅に削って1回だけリトライする。"""
+    _check_cancelled(cancel_event)
+    try:
+        return client.chat(compact_messages(messages))
+    except InvestigationCancelled:
+        raise
+    except Exception as e:  # noqa: BLE001
+        _check_cancelled(cancel_event)
+        if not _is_context_error(e):
+            raise
+    _check_cancelled(cancel_event)
+    return client.chat(compact_messages(messages, RETRY_TOKEN_BUDGET))
+
+
 def _question_port(question, tool_results):
     for r in tool_results:
         if r["name"] == "listening_ports":
@@ -135,8 +266,12 @@ def _port_finding(question, tool_results):
     return finding
 
 
-def _fallback_report(question, tool_results):
-    """モデルが最終報告を出せない時の決定的な報告（生タグなし・形式固定）。"""
+def _fallback_report(question, tool_results, reason="limit"):
+    """モデルが最終報告を出せない時の決定的な報告（生タグなし・形式固定）。
+
+    reason="error" はモデル側エラー（ctx超過の400等）で打ち切った場合。
+    生のエラー文字列は報告に含めない。
+    """
     finding = _port_finding(question, tool_results)
     if finding and finding["process"]:
         return "正常", (
@@ -170,9 +305,14 @@ def _fallback_report(question, tool_results):
         head = clean_report(r["result"])[:400].replace("\n", " / ")
         if head:
             evidence.append(f"- {r['name']}: {head}")
+    if reason == "error":
+        conclusion = ("モデル側で調査を続けられなくなったため、"
+                      "ここまでに集めた結果から報告します。原因は断定できませんでした。")
+    else:
+        conclusion = "調査ステップの上限に達したため、原因を断定できませんでした。"
     return "注意", (
         "【判定】注意\n"
-        "【結論】調査ステップの上限に達したため、原因を断定できませんでした。\n"
+        f"【結論】{conclusion}\n"
         "【根拠】\n" + ("\n".join(evidence) if evidence else "- ツール結果なし") + "\n"
         "【提案（要承認）】上の根拠を管理者が確認し、必要なら質問を絞って"
         "再度調査してください。修正操作は承認後に行ってください。\n"
@@ -201,12 +341,12 @@ def _force_final_report(client, messages, question, tool_results,
     for _ in range(2):
         _check_cancelled(cancel_event)
         try:
-            out = client.chat(messages)
+            out = _chat_with_retry(client, messages, cancel_event)
         except InvestigationCancelled:
             raise
         except Exception:  # noqa: BLE001 - モデル側失敗時は決定的報告へ
             _check_cancelled(cancel_event)
-            break
+            return _fallback_report(question, tool_results, reason="error")
         _check_cancelled(cancel_event)
         messages.append({"role": "assistant", "content": out})
         report = clean_report(out)
@@ -267,6 +407,10 @@ class LlamaClient:
                 data = json.load(r)
         except InvestigationCancelled:
             raise
+        except urllib.error.HTTPError as e:
+            # ctx超過等は400で返る。生ボディは画面に出さず、コードだけ渡す
+            _check_cancelled(self._cancel_event)
+            raise ModelRequestError(status=e.code) from None
         except Exception:
             # cancel() で接続を閉じた場合の読み取りエラーは停止として扱う
             _check_cancelled(self._cancel_event)
@@ -303,7 +447,15 @@ def investigate(client, toolbox, question, max_steps=6, log=print,
     tool_results = []
     for step in range(max_steps):
         _check_cancelled(cancel_event)
-        out = client.chat(messages)
+        try:
+            out = _chat_with_retry(client, messages, cancel_event)
+        except InvestigationCancelled:
+            raise
+        except Exception:  # noqa: BLE001 - 400リトライ後も駄目なら生エラーを出さない
+            _check_cancelled(cancel_event)
+            judgement, report = _fallback_report(
+                question, tool_results, reason="error")
+            return judgement, clean_report(report), messages
         _check_cancelled(cancel_event)
         messages.append({"role": "assistant", "content": out})
         report = clean_report(out)
@@ -325,8 +477,12 @@ def investigate(client, toolbox, question, max_steps=6, log=print,
             _check_cancelled(cancel_event)
             tool_results.append(
                 {"name": name, "arguments": args, "result": str(result)})
-            messages.append({"role": "user",
-                             "content": f"<tool_response>\n{result}\n</tool_response>"})
+            # 履歴へは2000字程度に切り詰めて入れる（ctx超過400防止）。
+            # 元の結果は tool_results に残し、フォールバック報告で使う。
+            messages.append({"role": "user", "content":
+                             "<tool_response>\n"
+                             + clip_tool_result(result)
+                             + "\n</tool_response>"})
             continue
         # 判定もツールも無い出力: 判定を促して続行（上限で強制報告へ）
         messages.append({"role": "user",

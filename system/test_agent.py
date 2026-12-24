@@ -9,7 +9,9 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from agent import InvestigationCancelled, clean_report, investigate  # noqa: E402
+from agent import (  # noqa: E402
+    InvestigationCancelled, ModelRequestError, clean_report, clip_tool_result,
+    compact_messages, investigate)
 from tools import ToolBox, listening_ports  # noqa: E402
 
 SS_LINE = ('LISTEN 0 5 0.0.0.0:12345 0.0.0.0:* '
@@ -194,6 +196,98 @@ def main():
     assert view["report"] == "停止しました", view
     assert view["steps"], view  # 途中ステップも履歴に残る
     print("ok: ジョブ停止 → 履歴に「停止しました」+途中ステップ")
+
+    # 9. ctx超過対策: ツール結果の切り詰め（先頭と末尾を残す）
+    long_result = "HEAD-MARKER " + "x" * 10000 + " TAIL-MARKER"
+    clipped = clip_tool_result(long_result)
+    assert len(clipped) < 2200, len(clipped)
+    assert "HEAD-MARKER" in clipped and "TAIL-MARKER" in clipped, clipped[:200]
+    assert "中略" in clipped
+    assert clip_tool_result("短い結果") == "短い結果"
+    print("ok: ツール結果を2000字程度に切り詰める")
+
+    # 10. 履歴圧縮: 長い履歴が予算内に収まり、system/質問/最新結果は残る
+    msgs = [{"role": "system", "content": "システム指示" * 100},
+            {"role": "user", "content": "12345のポート何が使ってる？"}]
+    for i in range(6):
+        msgs.append({"role": "assistant",
+                     "content": "<think>" + "考え中" * 500 + "</think>"
+                                '<tool_call>{"name": "journal_tail",'
+                                ' "arguments": {}}</tool_call>'})
+        msgs.append({"role": "user", "content":
+                     "<tool_response>\n" + f"結果{i} " + "ログ行です。" * 600
+                     + "\n</tool_response>"})
+    from agent import _messages_tokens
+    assert _messages_tokens(msgs) > 5600  # 圧縮前は予算超過
+    compacted = compact_messages(msgs)
+    assert _messages_tokens(compacted) <= 5600, _messages_tokens(compacted)
+    assert compacted[0]["content"].startswith("システム指示")
+    assert "12345" in compacted[1]["content"]
+    assert "結果5" in compacted[-1]["content"]  # 最新のツール結果は残る
+    assert all("<think>" not in m["content"] for m in compacted)
+    # 元の履歴は変更されない
+    assert "<think>" in msgs[2]["content"]
+    # リトライ用にさらに削れる（旧ctx 4096でも通る大きさ）
+    retry = compact_messages(msgs, 2400)
+    assert _messages_tokens(retry) <= 2400, _messages_tokens(retry)
+    print("ok: 履歴圧縮で予算内に収まる")
+
+    # 11. 400 → 履歴を削って1回リトライして成功する
+    class Flaky400Client:
+        def __init__(self):
+            self.calls = 0
+            self.seen_sizes = []
+
+        def chat(self, messages, max_tokens=700):
+            self.calls += 1
+            self.seen_sizes.append(_messages_tokens(messages))
+            if self.calls == 1:
+                raise ModelRequestError(status=400)
+            return ("【判定】正常\n【結論】問題ありません。\n"
+                    "【根拠】確認済み\n【提案（要承認）】対応不要\n【不明点】なし")
+
+    client = Flaky400Client()
+    judgement, report, _ = investigate(
+        client, FakeToolBox(), "大丈夫？", log=lambda s: None)
+    assert judgement == "正常" and client.calls == 2, (judgement, client.calls)
+    assert client.seen_sizes[1] <= client.seen_sizes[0], client.seen_sizes
+    print("ok: 400時は履歴を削ってリトライ")
+
+    # 12. 400 が続く場合: 生エラーを出さず決定的フォールバック報告
+    class Always400Client:
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, max_tokens=700):
+            self.calls += 1
+            # 1ステップ目はツール呼び出し、以降は400
+            if self.calls == 1:
+                return TOOL_CALL
+            raise ModelRequestError(status=400)
+
+    client = Always400Client()
+    judgement, report, _ = investigate(
+        client, FakeToolBox(), "12345のポートを使っているのは誰？",
+        log=lambda s: None)
+    assert judgement == "正常", (judgement, report)  # ポート結果から判定
+    assert "python3" in report and "4242" in report, report
+    assert "400" not in report and "Bad Request" not in report, report
+    assert_clean(report)
+    # リトライは1回だけ（初回+リトライで打ち切り）
+    assert client.calls == 3, client.calls
+    print("ok: 400が続いても生エラーなしでフォールバック報告")
+
+    # 13. 大きいツール結果が続いても履歴が膨らみ続けない
+    big = "ログ行です。" * 2000  # 12000字
+    client = FakeClient([TOOL_CALL])
+    judgement, report, history = investigate(
+        client, FakeToolBox(result=big), "調べて",
+        max_steps=6, log=lambda s: None)
+    for m in history:
+        if "<tool_response>" in str(m.get("content") or ""):
+            assert len(m["content"]) < 2300, len(m["content"])
+    assert_clean(report)
+    print("ok: 大きいツール結果でも履歴は2000字程度に抑えられる")
 
     print("\nALL PASS")
 

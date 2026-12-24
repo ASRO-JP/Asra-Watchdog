@@ -382,11 +382,14 @@ class App:
                     report = clean_report(report)
                 except InvestigationCancelled:
                     return  # cancel_job 側で「停止しました」保存済み
-                except Exception as e:  # noqa: BLE001
+                except Exception:  # noqa: BLE001
                     if job["status"] == "cancelled":
                         return
                     job["status"] = "error"
-                    job["report"] = f"調査中にエラー: {e}"
+                    # 生の例外文字列（HTTP 400 等）は画面に出さない
+                    job["report"] = ("調査中に問題が発生しました。"
+                                      "少し待ってから、質問を絞って"
+                                      "もう一度試してください。")
                     self._finish_chat(job)
                     return
                 with self.jobs_lock:

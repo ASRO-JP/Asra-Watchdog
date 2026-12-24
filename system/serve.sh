@@ -22,5 +22,8 @@ if [ -z "${LLAMA_SERVER:-}" ]; then
   echo "llama-server が見つかりません（llama.cpp をビルドしてください）" >&2; exit 1
 fi
 echo "model=$MODEL port=$PORT server=$LLAMA_SERVER"
+# ctx は8192確保する。4096だとツール結果を数ステップ積んだ時点で
+# プロンプトが溢れて llama-server が HTTP 400 を返す（実機で発生）。
+# agent.py 側でもツール結果の切り詰め・履歴圧縮・400リトライを行う。
 exec "$LLAMA_SERVER" -m "$MODEL" --host 127.0.0.1 --port "$PORT" \
-  -c 4096 -t "$(nproc)" --jinja
+  -c 8192 -t "$(nproc)" --jinja
