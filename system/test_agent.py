@@ -12,8 +12,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from agent import (  # noqa: E402
     InvestigationCancelled, ModelRequestError, clean_report, clip_tool_result,
     compact_messages, investigate)
-from tools import ToolBox, listening_ports  # noqa: E402
-from watcher import PATTERNS, detection_question, detection_signature  # noqa: E402
+from tools import ToolBox, journal_tail, listening_ports, service_status  # noqa: E402
+from watcher import (  # noqa: E402
+    COOLDOWN_SEC, PATTERNS, detection_label, detection_question,
+    detection_signature, is_user_service_line)
 
 SS_LINE = ('LISTEN 0 5 0.0.0.0:12345 0.0.0.0:* '
            'users:(("python3",pid=4242,fd=3))')
@@ -397,6 +399,86 @@ def main():
                            "systemd[1]: myapp.service: Failed to start", "/var/log/syslog")
     assert "myapp.service" in q and "app-api" not in q and "推測" in q, q
     print("ok: service_fail検知（正常終了で誤発火しない/署名/根拠行）")
+
+    # 再検知クールダウン既定は6時間（既知の壊れたサービスの連発防止）
+    assert COOLDOWN_SEC == 6 * 3600, COOLDOWN_SEC
+    assert detection_label(
+        "service_fail", "systemd[1]: sora-ai.service: Failed") == "sora-ai.service"
+    assert detection_label("oom", "Out of memory") == "oom"
+    print("ok: 再検知クールダウン既定6時間 / 検知ラベル")
+
+    # user service: systemd[1558] は user manager。質問にもヒントが入る
+    user_line = ("Dec 24 21:26:34 host systemd[1558]: "
+                 "asra-memory-watch.service: Main process exited, "
+                 "code=exited, status=1/FAILURE")
+    assert is_user_service_line(user_line)
+    assert not is_user_service_line(
+        "systemd[1]: sora-ai.service: Main process exited, status=200/CHDIR")
+    q = detection_question("service_fail", "原因を調べて", user_line,
+                           "/var/log/syslog")
+    assert "--user" in q and "asra-memory-watch.service" in q, q
+    print("ok: user service 行の判定と調査ヒント")
+
+    # journal_tail / service_status: システム側で見つからなければ --user も見る
+    def with_run_raw(handler, fn):
+        orig = tools._run_raw
+        tools._run_raw = handler
+        try:
+            return fn()
+        finally:
+            tools._run_raw = orig
+
+    def journal_handler(argv, timeout=10):
+        if "--user" in argv:
+            return ("2026-12-24T21:26:34+09:00 host python[9]: boom\n", True)
+        return ("-- No entries --\n", True)
+
+    result = with_run_raw(
+        journal_handler, lambda: journal_tail("asra-memory-watch.service"))
+    assert "user journal" in result and "boom" in result, result
+    result = with_run_raw(
+        lambda argv, timeout=10: ("-- No entries --\n", True),
+        lambda: journal_tail("nope.service"))
+    assert "system / --user どちらにもありません" in result, result
+    # システム側にあればそちらを返す（--user は見に行かない）
+    calls = []
+
+    def journal_system(argv, timeout=10):
+        calls.append(argv)
+        return ("2026-12-24T21:25:06+09:00 host systemd[1]: failed\n", True)
+
+    result = with_run_raw(
+        journal_system, lambda: journal_tail("sora-ai.service"))
+    assert "system journal" in result and len(calls) == 1, (result, calls)
+    print("ok: journal_tail は --user 側も見る")
+
+    def status_handler(argv, timeout=10):
+        if "--user" in argv:
+            return ("● asra-memory-watch.service - watch\n"
+                    "   Active: failed (Result: exit-code)\n", False)
+        return ("Unit asra-memory-watch.service could not be found.\n", False)
+
+    result = with_run_raw(
+        status_handler, lambda: service_status("asra-memory-watch.service"))
+    assert "user service" in result and "Active: failed" in result, result
+    # システム側で failed（非0終了でも出力あり）なら --user は見ない
+    calls = []
+
+    def status_system(argv, timeout=10):
+        calls.append(argv)
+        return ("● sora-ai.service\n   Active: failed (Result: exit-code)\n"
+                "   Main PID: 123 (code=exited, status=200/CHDIR)\n", False)
+
+    result = with_run_raw(
+        status_system, lambda: service_status("sora-ai.service"))
+    assert "system service" in result and "200/CHDIR" in result, result
+    assert len(calls) == 1, calls
+    result = with_run_raw(
+        lambda argv, timeout=10: ("Unit nope.service could not be found.\n",
+                                  False),
+        lambda: service_status("nope.service"))
+    assert "system / --user どちらにもありません" in result, result
+    print("ok: service_status は --user 側も見る")
 
     print("\nALL PASS")
 

@@ -47,17 +47,42 @@ PATTERNS = [
     ("error_burst", re.compile(r"\b(ERROR|FATAL|CRITICAL)\b"), 10, 60,
      "エラーログが急増している。原因を調べて"),
 ]
-COOLDOWN_SEC = 600
+# 同じサービスの再検知は既定6時間あける。何十万回も再起動を繰り返す
+# 既知の壊れたサービスで検知が次々積み上がらないようにするため。
+# Web UI では設定（detection_cooldown_min）で変更できる。
+COOLDOWN_SEC = 6 * 3600
 
 _UNIT_RE = re.compile(r"([\w@.\-]+\.service)\b")
+_SYSTEMD_PID_RE = re.compile(r"\bsystemd\[(\d+)\]:")
+
+
+def detection_unit(line):
+    """検知行に出ているサービス名（無ければ None）。"""
+    m = _UNIT_RE.search(line or "")
+    return m.group(1) if m else None
+
+
+def detection_label(name, line):
+    """無視ボタン/設定画面に出す名前。サービス名があればそれ。"""
+    return detection_unit(line) or name
+
+
+def is_user_service_line(line):
+    """systemd[1558] のように PID が 1 でない = user manager の可能性。
+
+    システムの systemd は PID 1。user service は journalctl --user /
+    systemctl --user でないと見えない（tools.py が両方見る）。
+    """
+    m = _SYSTEMD_PID_RE.search(line or "")
+    return bool(m) and m.group(1) != "1"
 
 
 def detection_signature(name, line):
     """同じ検知かどうかのキー。サービス名があればそれ単位、無ければ
     時刻・数値を伏せた行内容単位（再起動をまたいだクールダウン用）。"""
-    m = _UNIT_RE.search(line or "")
-    if m:
-        return f"{name}:{m.group(1)}"
+    unit = detection_unit(line)
+    if unit:
+        return f"{name}:{unit}"
     norm = re.sub(r"\d+", "#", (line or "").strip().lower())[:200]
     return f"{name}:{norm}"
 
@@ -70,8 +95,14 @@ def detection_question(name, base_question, line, log_path=None):
     """
     line = (line or "").strip()[:300]
     where = f"（監視ログ: {log_path}）" if log_path else ""
+    hint = ""
+    if is_user_service_line(line):
+        hint = ("この行は user service（systemd --user）の可能性があります。"
+                "journal_tail / service_status は --user 側も自動で見るので、"
+                "システム側で見つからなくても「存在しない」と断定しないでください。\n")
     return (f"{base_question}{where}\n"
             f"検知したログ行: {line}\n"
+            f"{hint}"
             "この行に出ているサービス・対象だけを調べてください。"
             "行に出ていないサービス名を推測で調べないでください。")
 
@@ -98,7 +129,8 @@ def run_investigation(client, toolbox, trigger, question):
     return judgement, report
 
 
-def watch(client, toolbox, log_paths, poll=1.0, duration=None, stop_after_first=False):
+def watch(client, toolbox, log_paths, poll=1.0, duration=None, stop_after_first=False,
+          cooldown_sec=COOLDOWN_SEC, ignored_signatures=()):
     """ログを tail して一次検知→調査。duration 秒で終了（デモ用）。"""
     if not log_paths:
         print("監視対象ログが未設定のため検知しません")
@@ -124,7 +156,10 @@ def watch(client, toolbox, log_paths, poll=1.0, duration=None, stop_after_first=
                     while dq and dq[0] < now - window:
                         dq.popleft()
                     sig = detection_signature(name, line)
-                    if len(dq) >= thresh and now - last_fired.get(sig, 0) > COOLDOWN_SEC:
+                    if sig in ignored_signatures:
+                        dq.clear()
+                        continue
+                    if len(dq) >= thresh and now - last_fired.get(sig, 0) > cooldown_sec:
                         last_fired[sig] = now
                         dq.clear()
                         run_investigation(
@@ -143,6 +178,8 @@ def main():
     ap.add_argument("--log", action="append", default=[], help="監視するログファイル")
     ap.add_argument("--ask", help="単発の調査質問")
     ap.add_argument("--server", default="http://127.0.0.1:8080", help="llama-server URL")
+    ap.add_argument("--cooldown-hours", type=float, default=COOLDOWN_SEC / 3600,
+                    help="同じ検知の再調査までの間隔（時間、既定6）")
     args = ap.parse_args()
 
     client = LlamaClient(args.server)
@@ -164,7 +201,8 @@ def main():
     elif args.ask:
         run_investigation(client, ToolBox(), "manual", args.ask)
     elif args.log:
-        watch(client, ToolBox(), args.log)
+        watch(client, ToolBox(), args.log,
+              cooldown_sec=max(0, args.cooldown_hours) * 3600)
     else:
         ap.print_help()
 
