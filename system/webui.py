@@ -52,6 +52,8 @@ MODELS = {
 }
 MODEL_DIR = os.environ.get("ASRA_MODEL_DIR", os.path.join(os.path.dirname(HERE), "model"))
 REPORT_NAME_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9_-]+\.json$")
+CHAT_PATH = os.environ.get("ASRA_CHAT", os.path.join(os.path.dirname(CONFIG_PATH), "chat_history.json"))
+CHAT_MAX = 200
 
 
 # ---------------------------------------------------------------- config
@@ -165,6 +167,69 @@ class App:
         self.server = None
         self.server_thread = None
         self._health_cache = (0.0, False)
+        self.chat_lock = threading.Lock()
+        self.chat = self._load_chat()  # サイトを閉じても残るチャット履歴
+
+    # ---- チャット履歴（ファイル保存。開き直しても復元できる）
+    def _load_chat(self):
+        try:
+            with open(CHAT_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            msgs = data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            msgs = []
+        # サーバー再起動で宙に浮いた調査中メッセージは中断扱いにする
+        for m in msgs:
+            if m.get("status") in ("queued", "running"):
+                m["status"] = "error"
+                m["report"] = m.get("report") or "サーバー再起動のため調査が中断しました。もう一度聞いてください。"
+        return msgs[-CHAT_MAX:]
+
+    def _save_chat_locked(self):
+        tmp = CHAT_PATH + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.chat[-CHAT_MAX:], f, ensure_ascii=False)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, CHAT_PATH)
+        except OSError:
+            pass
+
+    def chat_add(self, msg):
+        with self.chat_lock:
+            self.chat.append(msg)
+            self.chat = self.chat[-CHAT_MAX:]
+            self._save_chat_locked()
+        return msg
+
+    def chat_update(self, msg_id, **fields):
+        with self.chat_lock:
+            for m in self.chat:
+                if m.get("id") == msg_id:
+                    m.update(fields)
+                    break
+            self._save_chat_locked()
+
+    def chat_view(self):
+        # 進行中ジョブの最新ステップ/状態を履歴に重ねて返す
+        with self.chat_lock:
+            out = [dict(m) for m in self.chat]
+        for m in out:
+            job = self.jobs.get(m.get("job_id") or "")
+            if job and m.get("status") in ("queued", "running"):
+                m["status"] = job["status"]
+                m["steps"] = list(job["steps"])
+                if job.get("report"):
+                    m["report"] = job["report"]
+                if job.get("judgement"):
+                    m["judgement"] = job["judgement"]
+        return out
+
+    def active_jobs(self):
+        return [{"id": j["id"], "trigger": j["trigger"], "question": j["question"],
+                 "status": j["status"], "steps": list(j["steps"]),
+                 "created": j["created"]}
+                for j in self.jobs.values() if j["status"] in ("queued", "running")]
 
     # ---- 基本情報
     @property
@@ -189,34 +254,51 @@ class App:
         return ToolBox()
 
     # ---- 調査ジョブ（チャット質問 / 自動検知 共通）
-    def start_job(self, trigger, question):
+    def start_job(self, trigger, question, chat_msg_id=None):
         job_id = secrets.token_hex(6)
         job = {"id": job_id, "trigger": trigger, "question": question,
                "status": "queued", "steps": [], "judgement": None,
-               "report": None, "report_file": None,
-               "created": datetime.now().strftime("%H:%M:%S")}
+               "report": None, "report_file": None, "chat_msg_id": chat_msg_id,
+               "created": datetime.now().strftime("%H:%M:%S"),
+               "created_at": time.time()}
         self.jobs[job_id] = job
         threading.Thread(target=self._run_job, args=(job,), daemon=True).start()
         return job
 
+    def _finish_chat(self, job):
+        if job.get("chat_msg_id"):
+            self.chat_update(job["chat_msg_id"], status=job["status"],
+                             steps=list(job["steps"]), report=job.get("report"),
+                             judgement=job.get("judgement"))
+
+    def _job_step(self, job, s):
+        job["steps"].append(clean_report(s))
+        if job.get("chat_msg_id"):
+            self.chat_update(job["chat_msg_id"], status="running",
+                             steps=list(job["steps"]))
+
     def _run_job(self, job):
         with self.model_lock:
             job["status"] = "running"
+            if job.get("chat_msg_id"):
+                self.chat_update(job["chat_msg_id"], status="running", job_id=job["id"])
             client = LlamaClient(self.llama_url)
             if not client.health():
                 job["status"] = "error"
                 job["report"] = ("モデルサーバー（llama-server）に接続できません。"
                                   "先に ./serve.sh で起動してください。")
+                self._finish_chat(job)
                 return
             toolbox = self.toolbox()
             try:
                 judgement, report, _ = investigate(
                     client, toolbox, job["question"],
-                    log=lambda s: job["steps"].append(clean_report(s)))
+                    log=lambda s: self._job_step(job, s))
                 report = clean_report(report)
             except Exception as e:  # noqa: BLE001
                 job["status"] = "error"
                 job["report"] = f"調査中にエラー: {e}"
+                self._finish_chat(job)
                 return
             path = save_report(job["trigger"], job["question"], judgement,
                                report, toolbox.calls)
@@ -224,6 +306,7 @@ class App:
             job["report"] = report
             job["report_file"] = os.path.basename(path)[:-3] + ".json"
             job["status"] = "done"
+            self._finish_chat(job)
 
     # ---- ログ監視（watcher.PATTERNS を再利用）
     def watcher_running(self):
@@ -273,7 +356,14 @@ class App:
                             self.events.appendleft({
                                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                 "trigger": name, "question": question})
-                            self.start_job(name, question)
+                            msg = self.chat_add({
+                                "id": secrets.token_hex(6), "role": "assistant",
+                                "text": f"検知: {name}\n{question}", "status": "queued",
+                                "steps": [], "judgement": None, "report": None,
+                                "job_id": None,
+                                "time": datetime.now().strftime("%H:%M")})
+                            job = self.start_job(name, question, chat_msg_id=msg["id"])
+                            self.chat_update(msg["id"], job_id=job["id"])
             time.sleep(0.5)
         for f in files.values():
             f.close()
@@ -384,6 +474,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "unauthorized"}, 401)
             d = APP.read_report((q.get("name") or [""])[0])
             self.send_json(d or {"error": "not found"}, 200 if d else 404)
+        elif u.path == "/api/chat":
+            if not self.authed():
+                return self.send_json({"error": "unauthorized"}, 401)
+            self.send_json({"messages": APP.chat_view(),
+                            "active_jobs": APP.active_jobs()})
         elif u.path == "/api/job":
             if not self.authed():
                 return self.send_json({"error": "unauthorized"}, 401)
@@ -406,6 +501,7 @@ class Handler(BaseHTTPRequestHandler):
         routes = {
             "/api/logout": self.api_logout,
             "/api/ask": self.api_ask,
+            "/api/chat/clear": self.api_chat_clear,
             "/api/watch": self.api_watch,
             "/api/settings": self.api_settings,
             "/api/demo/inject": self.api_demo_inject,
@@ -436,6 +532,7 @@ class Handler(BaseHTTPRequestHandler):
             "llama_url": APP.llama_url,
             "model_kind": (cfg or {}).get("model_kind", "q4"),
             "uptime_sec": int(time.time() - APP.started_at),
+            "active_jobs": APP.active_jobs() if cfg else [],
         })
 
     def api_model_status(self):
@@ -524,11 +621,30 @@ class Handler(BaseHTTPRequestHandler):
         question = (data.get("question") or "").strip()
         if not question:
             return self.send_json({"error": "質問を入力してください"}, 400)
+        question = question[:500]
+        now = datetime.now().strftime("%H:%M")
+        APP.chat_add({"id": secrets.token_hex(6), "role": "user",
+                      "text": question, "time": now})
         reply = smalltalk_reply(question)
         if reply is not None:
+            APP.chat_add({"id": secrets.token_hex(6), "role": "assistant",
+                          "text": reply, "status": "done", "steps": [],
+                          "judgement": None, "report": None, "time": now})
             return self.send_json({"reply": reply})
-        job = APP.start_job("manual", question[:500])
-        self.send_json({"job_id": job["id"]})
+        msg = APP.chat_add({"id": secrets.token_hex(6), "role": "assistant",
+                            "text": None, "status": "queued", "steps": [],
+                            "judgement": None, "report": None, "job_id": None,
+                            "time": now})
+        job = APP.start_job("manual", question, chat_msg_id=msg["id"])
+        APP.chat_update(msg["id"], job_id=job["id"])
+        self.send_json({"job_id": job["id"], "message_id": msg["id"]})
+
+    def api_chat_clear(self, data):
+        with APP.chat_lock:
+            APP.chat = [m for m in APP.chat
+                        if m.get("status") in ("queued", "running")]
+            APP._save_chat_locked()
+        self.send_json({"ok": True})
 
     def api_watch(self, data):
         if data.get("action") == "start":
@@ -658,130 +774,121 @@ def main():
 PAGE = r"""<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Asra ログ調査</title>
+<title>ログ調査</title>
 <style>
-:root{--bg:#07080b;--panel:rgba(22,23,28,.72);--panel2:rgba(30,31,38,.78);
---line:rgba(201,168,106,.18);--line2:rgba(255,255,255,.07);
---text:#ece7dd;--muted:#a49c8d;--gold:#c9a86a;--gold2:#e8d0a0;--gold-dim:#8a734a;
---ok:#7fc8a9;--warn:#e3b341;--bad:#e07a6b;--radius:18px;
---shadow:0 24px 60px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.05)}
-*{box-sizing:border-box}html{scroll-behavior:smooth}
-body{margin:0;color:var(--text);font-size:14.5px;line-height:1.75;letter-spacing:.015em;
-font-family:"Hiragino Mincho ProN","Yu Mincho",serif;
+:root{--bg:#101216;--panel:#171a20;--panel2:#1d2129;--line:#262b35;
+--text:#e6e9ee;--muted:#9aa3b2;--accent:#4f8cff;--accent2:#2f6fe4;
+--ok:#3fb97f;--warn:#e0a83c;--bad:#e05c4c;--radius:14px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-size:14.5px;line-height:1.65;
 font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif;
-background:
-radial-gradient(1000px 500px at 85% -12%,rgba(201,168,106,.13),transparent 60%),
-radial-gradient(800px 460px at -12% 0,rgba(120,110,90,.10),transparent 55%),
-linear-gradient(180deg,#0a0b0f,#060709 55%,#08090c);min-height:100vh;background-attachment:fixed}
-code,pre,.step{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-header{position:sticky;top:0;z-index:10;padding:16px 26px;border-bottom:1px solid var(--line);
-display:flex;gap:14px;align-items:center;flex-wrap:wrap;
-background:rgba(8,9,12,.72);backdrop-filter:blur(18px) saturate(1.2);-webkit-backdrop-filter:blur(18px) saturate(1.2)}
-header .logo{font-weight:700;font-size:19px;letter-spacing:.28em;text-transform:uppercase;
-background:linear-gradient(120deg,#f0dcb2,var(--gold) 55%,#9a7d4c);
--webkit-background-clip:text;background-clip:text;color:transparent}
-header .logo::after{content:"";display:block;height:1px;margin-top:3px;
-background:linear-gradient(90deg,var(--gold),transparent)}
-header .sub{color:var(--muted);letter-spacing:.18em;font-size:12px}
-main{max-width:980px;margin:0 auto;padding:34px 20px 64px}
-.card{background:linear-gradient(165deg,var(--panel2),var(--panel));
-border:1px solid var(--line);border-radius:var(--radius);
-padding:28px 30px;margin-bottom:20px;box-shadow:var(--shadow);
-backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);animation:rise .5s cubic-bezier(.22,.8,.3,1) both}
-h2{font-size:16px;font-weight:600;letter-spacing:.14em;margin:0 0 16px;color:#f2ead9}
-h2::after{content:"";display:block;width:34px;height:1px;margin-top:9px;
-background:linear-gradient(90deg,var(--gold),transparent)}
-h3{font-size:12px;font-weight:600;color:var(--gold);letter-spacing:.16em;margin:24px 0 10px}
-label{display:block;margin:14px 0 7px;color:var(--muted);font-size:12.5px;letter-spacing:.08em}
-input,textarea,select{width:100%;background:rgba(0,0,0,.35);border:1px solid var(--line2);color:var(--text);
-border-radius:12px;padding:11px 14px;font:inherit;transition:border-color .25s,box-shadow .25s,background .25s}
-input:focus,textarea:focus,select:focus{outline:none;border-color:rgba(201,168,106,.65);
-box-shadow:0 0 0 3px rgba(201,168,106,.14);background:rgba(0,0,0,.5)}
-button{background:linear-gradient(160deg,#ecd3a1,var(--gold) 55%,#a98850);color:#1c160c;border:0;
-border-radius:999px;padding:11px 24px;font:inherit;font-weight:700;letter-spacing:.06em;cursor:pointer;
-white-space:nowrap;transition:transform .18s,filter .2s,box-shadow .25s;
-box-shadow:0 8px 24px rgba(201,168,106,.22),inset 0 1px 0 rgba(255,255,255,.5)}
-button:hover:not(:disabled){filter:brightness(1.07);transform:translateY(-1px);
-box-shadow:0 12px 30px rgba(201,168,106,.3),inset 0 1px 0 rgba(255,255,255,.5)}
-button:active:not(:disabled){transform:translateY(0) scale(.985)}
-button.sub{background:rgba(255,255,255,.04);color:var(--text);border:1px solid var(--line);box-shadow:none;font-weight:600}
-button.sub:hover:not(:disabled){border-color:rgba(201,168,106,.5);background:rgba(201,168,106,.07)}
-button:disabled{opacity:.45;cursor:wait}
-.radio{display:flex;gap:12px;border:1px solid var(--line2);border-radius:14px;padding:16px 18px;margin:10px 0;
-cursor:pointer;background:rgba(255,255,255,.02);transition:border-color .25s,background .25s,transform .18s}
-.radio:hover{border-color:rgba(201,168,106,.45);transform:translateY(-1px)}
-.radio.sel{border-color:rgba(201,168,106,.8);background:linear-gradient(160deg,rgba(201,168,106,.13),rgba(201,168,106,.04));
-box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 10px 26px rgba(0,0,0,.3)}
-.radio b{display:block;letter-spacing:.05em}.radio span{color:var(--muted);font-size:12.5px}
-.warnbox{border:1px solid rgba(227,179,65,.45);color:#ecd28a;background:rgba(227,179,65,.06);
-border-radius:12px;padding:12px 15px;margin:12px 0;display:none;animation:rise .4s ease both}
-.err{color:var(--bad);margin-top:12px;white-space:pre-wrap}
-.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+min-height:100vh;display:flex;flex-direction:column}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{position:sticky;top:0;z-index:20;padding:12px 18px;border-bottom:1px solid var(--line);
+display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:rgba(16,18,22,.92);
+backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+header .title{font-weight:700;font-size:16px}
+main{flex:1;width:100%;max-width:900px;margin:0 auto;padding:18px 14px 28px;display:flex;flex-direction:column}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+padding:20px;margin-bottom:14px;animation:fade .25s ease both}
+h2{font-size:15px;margin:0 0 12px}
+h3{font-size:13px;color:var(--muted);margin:20px 0 8px}
+label{display:block;margin:12px 0 6px;color:var(--muted);font-size:12.5px}
+input,textarea,select{width:100%;background:#0d0f13;border:1px solid var(--line);color:var(--text);
+border-radius:10px;padding:10px 12px;font:inherit}
+input:focus,textarea:focus{outline:none;border-color:var(--accent)}
+button{background:var(--accent2);color:#fff;border:0;border-radius:10px;padding:10px 18px;
+font:inherit;font-weight:600;cursor:pointer;white-space:nowrap;transition:filter .15s,transform .1s}
+button:hover:not(:disabled){filter:brightness(1.12)}
+button:active:not(:disabled){transform:scale(.98)}
+button.sub{background:var(--panel2);color:var(--text);border:1px solid var(--line)}
+button:disabled{opacity:.5;cursor:wait}
+.radio{display:flex;gap:10px;border:1px solid var(--line);border-radius:12px;padding:14px 16px;
+margin:8px 0;cursor:pointer;background:var(--panel2)}
+.radio.sel{border-color:var(--accent);background:rgba(79,140,255,.08)}
+.radio b{display:block}.radio span{color:var(--muted);font-size:12.5px}
+.warnbox{border:1px solid rgba(224,168,60,.5);color:#ecc987;background:rgba(224,168,60,.07);
+border-radius:10px;padding:11px 14px;margin:10px 0;display:none}
+.err{color:var(--bad);margin-top:10px;white-space:pre-wrap}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;
-padding:4px 13px;font-size:11.5px;font-weight:600;letter-spacing:.1em;background:rgba(255,255,255,.03);color:var(--muted)}
-.badge.ok{color:var(--ok);border-color:rgba(127,200,169,.45);background:rgba(127,200,169,.08)}
-.badge.bad{color:var(--bad);border-color:rgba(224,122,107,.5);background:rgba(224,122,107,.08)}
-.badge.warn{color:var(--warn);border-color:rgba(227,179,65,.45);background:rgba(227,179,65,.08)}
-.jbadge{display:inline-flex;align-items:center;gap:7px;border-radius:999px;padding:3px 13px;
-font-size:12px;font-weight:700;letter-spacing:.12em;border:1px solid;animation:pop .45s cubic-bezier(.22,.8,.3,1) both}
-.jbadge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;box-shadow:0 0 8px currentColor}
-.jbadge.j-正常{color:var(--ok);border-color:rgba(127,200,169,.5);background:rgba(127,200,169,.1)}
-.jbadge.j-注意{color:var(--warn);border-color:rgba(227,179,65,.5);background:rgba(227,179,65,.1)}
-.jbadge.j-障害{color:var(--bad);border-color:rgba(224,122,107,.55);background:rgba(224,122,107,.11)}
+padding:3px 11px;font-size:11.5px;font-weight:600;color:var(--muted);background:var(--panel2)}
+.badge.ok{color:var(--ok)}.badge.bad{color:var(--bad)}.badge.warn{color:var(--warn)}
+.jbadge{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 11px;
+font-size:12px;font-weight:700;border:1px solid}
+.jbadge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.jbadge.j-正常{color:var(--ok);border-color:rgba(63,185,127,.5);background:rgba(63,185,127,.1)}
+.jbadge.j-注意{color:var(--warn);border-color:rgba(224,168,60,.5);background:rgba(224,168,60,.1)}
+.jbadge.j-障害{color:var(--bad);border-color:rgba(224,92,76,.5);background:rgba(224,92,76,.1)}
 .jbadge.j-不明{color:var(--muted);border-color:var(--line)}
 table{width:100%;border-collapse:collapse}
-td,th{padding:11px 10px;border-bottom:1px solid var(--line2);text-align:left;vertical-align:top}
-th{color:var(--gold);font-size:11.5px;font-weight:600;letter-spacing:.16em}
-tr.clickable{cursor:pointer;transition:background .2s}
-tr.clickable:hover{background:rgba(201,168,106,.06)}
-pre{white-space:pre-wrap;word-break:break-word;background:rgba(0,0,0,.42);
-border:1px solid var(--line2);border-left:2px solid rgba(201,168,106,.55);
-border-radius:12px;padding:16px 18px;max-height:480px;overflow:auto;animation:rise .45s ease both;line-height:1.7}
-.chatmsg{margin:18px 0;animation:rise .4s ease both}
-.chatmsg .who{color:var(--gold);font-size:11.5px;letter-spacing:.16em;margin-bottom:6px;font-weight:600}
-.chatmsg .bubble{background:rgba(255,255,255,.03);border:1px solid var(--line2);border-radius:14px;padding:12px 16px}
-.step{color:var(--muted);font-size:12px;padding:4px 0 4px 22px;position:relative;animation:slidein .35s ease both}
-.step::before{content:"—";position:absolute;left:2px;color:var(--gold)}
-.loading{display:inline-flex;align-items:center;gap:10px;color:var(--muted);font-size:13px;padding:6px 0}
-.spinner{width:15px;height:15px;border-radius:50%;border:1.5px solid var(--line2);
-border-top-color:var(--gold);animation:spin .9s linear infinite;flex:none}
-.dots::after{content:"";animation:dots 1.4s steps(4) infinite}
-.pulse-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);margin-right:8px;
-box-shadow:0 0 0 0 rgba(127,200,169,.5);animation:pulse 2s infinite;vertical-align:1px}
-.j-障害{color:var(--bad);font-weight:700}.j-注意{color:var(--warn);font-weight:700}.j-正常{color:var(--ok);font-weight:700}
-.tabs{display:flex;gap:6px;margin-bottom:22px;overflow-x:auto;padding:5px;scrollbar-width:none;
--webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:999px;
-background:rgba(10,11,15,.6);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
-box-shadow:var(--shadow)}
+td,th{padding:9px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--muted);font-size:12px}
+tr.clickable{cursor:pointer}tr.clickable:hover{background:var(--panel2)}
+pre{white-space:pre-wrap;word-break:break-word;background:#0d0f13;border:1px solid var(--line);
+border-radius:10px;padding:12px 14px;max-height:480px;overflow:auto;line-height:1.6;font-size:13px}
+.tabs{display:flex;gap:4px;margin-bottom:14px;overflow-x:auto;scrollbar-width:none;
+background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:4px}
 .tabs::-webkit-scrollbar{display:none}
-.tabs button{flex:0 0 auto;background:transparent;color:var(--muted);border:1px solid transparent;
-box-shadow:none;display:inline-flex;align-items:center;gap:7px;padding:9px 18px;font-weight:600}
-.tabs button:hover{color:var(--text);transform:none;filter:none}
-.tabs button.sel{background:linear-gradient(160deg,#ecd3a1,var(--gold) 60%,#a98850);color:#1c160c;
-box-shadow:0 6px 18px rgba(201,168,106,.28),inset 0 1px 0 rgba(255,255,255,.5)}
-#tabbody{animation:fade .4s ease both}
-a{color:var(--gold2);text-decoration:none;border-bottom:1px solid rgba(201,168,106,.4)}
-a:hover{color:#f4e3ba}
-.hidden{display:none}.muted{color:var(--muted);font-size:12.5px}
-#dl-bar{background:linear-gradient(90deg,#a98850,var(--gold2))!important;
-box-shadow:0 0 12px rgba(201,168,106,.45)}
-@keyframes fade{from{opacity:0}to{opacity:1}}
-@keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
-@keyframes slidein{from{opacity:0;transform:translateX(-6px)}to{opacity:1;transform:none}}
-@keyframes pop{0%{opacity:0;transform:scale(.88)}60%{transform:scale(1.05)}100%{opacity:1;transform:scale(1)}}
+.tabs button{flex:1 0 auto;background:transparent;color:var(--muted);border:0;padding:9px 14px}
+.tabs button.sel{background:var(--panel2);color:var(--text)}
+#tabbody{animation:fade .25s ease both;display:flex;flex-direction:column;flex:1;min-height:0}
+a{color:var(--accent)}
+.muted{color:var(--muted);font-size:12.5px}
+.pulse-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);
+margin-right:7px;animation:pulse 2s infinite;vertical-align:1px}
+.j-障害{color:var(--bad);font-weight:700}.j-注意{color:var(--warn);font-weight:700}
+.j-正常{color:var(--ok);font-weight:700}
+/* ---------- チャット ---------- */
+.chatwrap{display:flex;flex-direction:column;flex:1;min-height:0;
+background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+.chathead{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.chathead b{font-size:14.5px}
+.chathead .sub{color:var(--muted);font-size:12px}
+.chathead button{margin-left:auto;padding:6px 12px;font-size:12.5px}
+#chatlog{flex:1;overflow-y:auto;padding:16px 14px 8px;min-height:300px;
+max-height:calc(100dvh - 320px);scroll-behavior:smooth}
+.msg{display:flex;margin:0 0 14px;animation:fade .25s ease both}
+.msg.user{justify-content:flex-end}
+.bubble{max-width:82%;padding:10px 14px;border-radius:16px;white-space:pre-wrap;word-break:break-word}
+.msg.user .bubble{background:var(--accent2);color:#fff;border-bottom-right-radius:5px}
+.msg.assistant .bubble{background:var(--panel2);border:1px solid var(--line);border-bottom-left-radius:5px}
+.msg .meta{font-size:11px;color:var(--muted);margin-top:4px}
+.msg.user .meta{text-align:right}
+.msg .col{display:flex;flex-direction:column;max-width:82%}
+.msg .col .bubble{max-width:100%}
+.msg.user .col{align-items:flex-end}
+.steps{margin-top:8px;border-top:1px solid var(--line);padding-top:6px}
+.steps summary{color:var(--muted);font-size:12px;cursor:pointer;list-style:none}
+.steps summary::-webkit-details-marker{display:none}
+.step{color:var(--muted);font-size:12px;padding:2px 0 2px 14px;position:relative}
+.step::before{content:"·";position:absolute;left:3px}
+.report{margin-top:8px;white-space:pre-wrap;word-break:break-word;font-size:13.5px;
+background:#0d0f13;border:1px solid var(--line);border-radius:10px;padding:11px 13px}
+.typing{display:inline-flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}
+.spinner{width:14px;height:14px;border-radius:50%;border:2px solid var(--line);
+border-top-color:var(--accent);animation:spin .8s linear infinite;flex:none}
+.chatbar{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line);
+background:var(--panel);position:sticky;bottom:0}
+.chatbar input{flex:1;border-radius:999px;padding:11px 16px}
+.chatbar button{border-radius:999px;padding:11px 20px}
+.empty{color:var(--muted);text-align:center;padding:36px 16px;font-size:13.5px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:14px}
+.chips button{background:var(--panel2);color:var(--text);border:1px solid var(--line);
+border-radius:999px;padding:7px 14px;font-size:12.5px;font-weight:500}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 @keyframes spin{to{transform:rotate(360deg)}}
-@keyframes pulse{70%{box-shadow:0 0 0 8px rgba(127,200,169,0)}100%{box-shadow:0 0 0 0 rgba(127,200,169,0)}}
-@keyframes dots{0%{content:""}25%{content:"."}50%{content:".."}75%{content:"..."}}
-@media(max-width:640px){main{padding:20px 12px 48px}.card{padding:20px 18px}
-header{padding:13px 16px}.tabs button{padding:9px 15px;font-size:13px}
-table{display:block;overflow-x:auto}td,th{white-space:normal}}
+@keyframes pulse{70%{box-shadow:0 0 0 7px rgba(63,185,127,0)}100%{box-shadow:0 0 0 0 rgba(63,185,127,0)}}
+@media(max-width:640px){main{padding:12px 8px 18px}.card{padding:16px}
+.bubble,.msg .col{max-width:90%}#chatlog{max-height:calc(100dvh - 300px);padding:12px 10px 6px}
+table{display:block;overflow-x:auto}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
-<header><span class="logo">Asra</span><span class="sub">ログ調査システム</span>
+<header><span class="title">ログ調査</span>
 <span id="hdr-badges" class="row" style="margin-left:auto"></span></header>
 <main id="app">読み込み中…</main>
 <script>
-let S=null, csrf=null;
+let S=null, csrf=null, tab="chat", chatPoll=null;
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path,opt={}){
@@ -795,8 +902,10 @@ const jbadge=j=>j?`<span class="jbadge j-${esc(j)}">${esc(j)}</span>`:"";
 
 async function boot(){
   S=await api("/api/state"); csrf=S.csrf;
+  const active=(S.active_jobs||[]).length;
   $("#hdr-badges").innerHTML =
     (S.demo?'<span class="badge warn">デモモード</span>':"")+
+    (active?`<span class="badge warn">調査中 ${active}件</span>`:"")+
     (S.setup_done?(S.bind==="lan"?'<span class="badge warn">LAN公開中</span>':'<span class="badge ok">デバイス内のみ</span>'):"")+
     (S.setup_done&&S.authed?(S.model_ok?'<span class="badge ok">モデル接続OK</span>':'<span class="badge bad">モデル未接続</span>'):"");
   if(!S.setup_done) return viewSetup();
@@ -808,7 +917,7 @@ async function boot(){
 function viewSetup(){
   $("#app").innerHTML=`
   <div class="card"><h2>セットアップ</h2>
-  <p class="muted">Asraがサーバーのログを常駐監視し、異常を検知したら読み取り専用ツールで
+  <p class="muted">サーバーのログを常駐監視し、異常を検知したら読み取り専用ツールで
   自分で調べて、正常／注意／障害の判定と原因を報告します。修正は提案のみで、実行はしません。</p>
   <h3>1. 管理画面をどこから開けるようにしますか？</h3>
   <div class="radio sel" id="r-local"><div><b>このデバイス内のみ（おすすめ）</b>
@@ -825,8 +934,8 @@ function viewSetup(){
     <span>3.98 GiB。重い分、量子化の劣化が小さい。</span></div></div>
   <div id="dl-wrap" style="margin:10px 0">
     <div class="muted" id="dl-label">モデルダウンロード状況を確認中…</div>
-    <div style="height:14px;background:#8883;border-radius:7px;overflow:hidden;margin-top:6px">
-      <div id="dl-bar" style="height:100%;width:0%;background:var(--gold);transition:width .5s"></div>
+    <div style="height:10px;background:#ffffff14;border-radius:5px;overflow:hidden;margin-top:6px">
+      <div id="dl-bar" style="height:100%;width:0%;background:var(--accent);transition:width .5s"></div>
     </div>
   </div>
   <h3>3. 管理パスワード</h3>
@@ -862,7 +971,7 @@ function viewSetup(){
         port:+$("#port").value,demo:$("#demo").checked,
         watch_logs:$("#logs").value.split("\n").map(s=>s.trim()).filter(Boolean)});
       $("#app").innerHTML=`<div class="card"><h2>セットアップ完了</h2>
-        <p>管理画面はこちらです:</p><p><a href="${esc(d.url)}" style="color:var(--gold2)">${esc(d.url)}</a></p>
+        <p>管理画面はこちらです:</p><p><a href="${esc(d.url)}">${esc(d.url)}</a></p>
         <p class="muted">数秒後に自動で移動します…</p></div>`;
       setTimeout(()=>location.href=d.url,2500);
     }catch(e){$("#err").textContent=e.message;$("#go").disabled=false;}
@@ -871,7 +980,7 @@ function viewSetup(){
 
 /* ---------- ログイン ---------- */
 function viewLogin(){
-  $("#app").innerHTML=`<div class="card" style="max-width:420px;margin:40px auto">
+  $("#app").innerHTML=`<div class="card" style="max-width:420px;margin:40px auto;width:100%">
   <h2>ログイン</h2><label>管理パスワード</label>
   <input type="password" id="pw" autocomplete="current-password">
   <div class="row" style="margin-top:14px"><button id="go">ログイン</button></div>
@@ -882,26 +991,31 @@ function viewLogin(){
 }
 
 /* ---------- 管理画面 ---------- */
-let tab="status";
 function viewDashboard(){
+  if(chatPoll){clearInterval(chatPoll);chatPoll=null;}
   $("#app").innerHTML=`
   <div class="tabs">
-    <button data-t="status">◉ 監視</button><button data-t="chat">💬 チャット</button>
-    <button data-t="reports">▤ 履歴・報告</button><button data-t="settings">⚙ 設定</button>
-    ${S.has_password?'<button id="logout" style="margin-left:auto">ログアウト</button>':""}
+    <button data-t="chat">チャット</button><button data-t="status">監視</button>
+    <button data-t="reports">履歴・報告</button><button data-t="settings">設定</button>
+    ${S.has_password?'<button id="logout">ログアウト</button>':""}
   </div><div id="tabbody"></div>`;
-  document.querySelectorAll(".tabs button[data-t]").forEach(b=>
-    b.onclick=()=>{tab=b.dataset.t;viewDashboard();});
-  document.querySelectorAll(".tabs button[data-t]").forEach(b=>
-    b.classList.toggle("sel",b.dataset.t===tab));
+  document.querySelectorAll(".tabs button[data-t]").forEach(b=>{
+    b.classList.toggle("sel",b.dataset.t===tab);
+    b.onclick=()=>{tab=b.dataset.t;viewDashboard();};});
   const lo=$("#logout"); if(lo) lo.onclick=async()=>{await post("/api/logout");boot();};
   ({status:tabStatus,chat:tabChat,reports:tabReports,settings:tabSettings})[tab]();
 }
 
 async function tabStatus(){
   const d=await api("/api/reports").catch(()=>({reports:[],events:[]}));
-  const last=d.reports[0];
+  const st=await api("/api/state").catch(()=>S); S=st;
+  const last=d.reports[0], active=st.active_jobs||[];
   $("#tabbody").innerHTML=`
+  ${active.length?`<div class="card"><h2>調査中</h2>
+    ${active.map(j=>`<p><span class="spinner" style="display:inline-block;vertical-align:-2px"></span>
+      ${esc(j.question)} <span class="muted">（${esc(j.created)} 開始・${j.steps.length}ステップ）</span></p>
+      ${(j.steps||[]).slice(-3).map(s=>`<div class="step">${esc(s)}</div>`).join("")}`).join("")}
+    <div class="row" style="margin-top:10px"><button id="go-chat">チャットで見る</button></div></div>`:""}
   <div class="card"><h2>監視状態</h2>
   <table>
    <tr><td>公開範囲</td><td>${S.bind==="lan"?`LAN公開（http://${esc(S.lan_ip||"")}:${S.port}/）`:"このデバイス内のみ（127.0.0.1）"}</td></tr>
@@ -916,6 +1030,7 @@ async function tabStatus(){
     ${S.demo?'<button id="inject" class="sub">疑似障害を発生させる（502頻発）</button>':""}
   </div><div class="err" id="err"></div><p class="muted" id="msg"></p></div>
   <div class="card"><h2>最近の検知</h2>${eventsHtml(d.events)}</div>`;
+  const gc=$("#go-chat"); if(gc) gc.onclick=()=>{tab="chat";viewDashboard();};
   const act=async(fn)=>{try{const r=await fn();$("#msg").textContent=r.message||"";
     if(r.suggestions&&r.suggestions.length){
       $("#msg").innerHTML=esc(r.message||"")+"<br>候補: "+r.suggestions.map(esc).join(", ")+
@@ -935,41 +1050,71 @@ function eventsHtml(events){
 }
 
 /* ---------- チャット ---------- */
-let chatLog=[];
-function tabChat(){
-  $("#tabbody").innerHTML=`<div class="card"><h2>Asraに質問（調査させる）</h2>
-  <p class="muted">例:「ログインできない人がいる」「ディスク容量は大丈夫？」「SSH攻撃されてない？」
-  Asraが読み取り専用ツールで調べて、判定と根拠を報告します。修正は提案のみです。</p>
-  <div id="chatlog">${chatLog.map(m=>`<div class="chatmsg"><div class="who">${esc(m.who)} ${m.judgement?jbadge(m.judgement):""}</div><div class="bubble">${m.html}</div></div>`).join("")}</div>
-  <div class="row"><input id="q" placeholder="質問を入力…" style="flex:1">
-  <button id="ask">調査させる</button></div>
-  <div class="err" id="err"></div></div>`;
+function msgHtml(m){
+  if(m.role==="user")
+    return `<div class="msg user"><div class="col"><div class="bubble">${esc(m.text)}</div>
+      <div class="meta">${esc(m.time||"")}</div></div></div>`;
+  const running=m.status==="queued"||m.status==="running";
+  const steps=(m.steps||[]).length?
+    `<details class="steps" ${running?"open":""}><summary>調査ステップ ${m.steps.length}件</summary>
+     ${m.steps.map(s=>`<div class="step">${esc(s)}</div>`).join("")}</details>`:"";
+  let body="";
+  if(m.text) body+=esc(m.text);
+  if(running) body+=`<span class="typing"><span class="spinner"></span>${m.status==="queued"?"順番待ち…":"調査中…（閉じても続きます）"}</span>`;
+  if(m.report) body+=`<div class="report">${esc(m.report)}</div>`;
+  return `<div class="msg assistant"><div class="col"><div class="bubble">
+    ${m.judgement?jbadge(m.judgement)+"<br>":""}${body}${steps}</div>
+    <div class="meta">${esc(m.time||"")}${running?" ・ 調査中":""}</div></div></div>`;
+}
+async function tabChat(){
+  $("#tabbody").innerHTML=`<div class="chatwrap">
+    <div class="chathead"><b>AIに聞く</b><span class="sub">読み取り専用で調べて報告します</span>
+      <button id="clear" class="sub">履歴を消す</button></div>
+    <div id="chatlog"><div class="empty">読み込み中…</div></div>
+    <div class="err" id="err" style="padding:0 14px"></div>
+    <div class="chatbar"><input id="q" placeholder="メッセージを入力…" autocomplete="off">
+      <button id="ask">送信</button></div></div>`;
+  const log=$("#chatlog");
+  const scrollBottom=()=>{log.scrollTop=log.scrollHeight;};
+  let first=true;
+  const render=async()=>{
+    if(!document.body.contains(log)) return false;
+    const d=await api("/api/chat");
+    const nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<120;
+    log.innerHTML=d.messages.length?d.messages.map(msgHtml).join(""):
+      `<div class="empty">サーバーのことで気になることを聞いてください。
+       <div class="chips">
+         <button data-q="ディスク容量は大丈夫？">ディスク容量は大丈夫？</button>
+         <button data-q="SSH攻撃されてない？">SSH攻撃されてない？</button>
+         <button data-q="エラーが出てないか確認して">エラーが出てないか確認して</button>
+       </div></div>`;
+    log.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>{$("#q").value=b.dataset.q;ask();});
+    if(first||nearBottom) scrollBottom();
+    first=false;
+    return d.messages.some(m=>m.status==="queued"||m.status==="running");
+  };
   const ask=async()=>{
     const q=$("#q").value.trim(); if(!q) return;
-    $("#q").value=""; $("#ask").disabled=true;
-    chatLog.push({who:"あなた",html:esc(q)});
-    const idx=chatLog.push({who:"Asra（調査中…）",html:'<span class="loading"><span class="spinner"></span><span class="dots">考え中（CPU推論のため数分かかることがあります）</span></span>'})-1;
-    tabChat();
-    try{
-      const res=await post("/api/ask",{question:q});
-      if(res.reply){chatLog[idx].who="Asra";chatLog[idx].html=esc(res.reply);tabChat();
-        const b=$("#ask"); if(b) b.disabled=false; return;}
-      const job_id=res.job_id;
-      while(true){
-        await new Promise(r=>setTimeout(r,2000));
-        const job=await api("/api/job?id="+job_id);
-        chatLog[idx].html=(job.steps||[]).map(s=>`<div class="step">${esc(s)}</div>`).join("")+
-          (job.report?`<pre>${esc(job.report)}</pre>`:'<span class="loading"><span class="spinner"></span><span class="dots">調査中</span></span>');
-        if(job.status==="done"||job.status==="error"){
-          chatLog[idx].who="Asra"; chatLog[idx].judgement=job.judgement||"";
-          tabChat(); break;
-        }
-        const el=$("#chatlog"); if(el) tabChat();
-      }
-    }catch(e){$("#err").textContent=e.message;}
-    const b=$("#ask"); if(b) b.disabled=false;
+    $("#q").value=""; $("#err").textContent="";
+    try{await post("/api/ask",{question:q});}
+    catch(e){$("#err").textContent=e.message;}
+    first=true; await render().catch(()=>{});
+    startPoll();
   };
-  $("#ask").onclick=ask; $("#q").onkeydown=e=>{if(e.key==="Enter")ask();};
+  const startPoll=()=>{
+    if(chatPoll) return;
+    chatPoll=setInterval(async()=>{
+      if(tab!=="chat"||!document.body.contains(log)){clearInterval(chatPoll);chatPoll=null;return;}
+      try{const running=await render(); if(!running){clearInterval(chatPoll);chatPoll=null;}}
+      catch(e){}
+    },2000);
+  };
+  $("#ask").onclick=ask;
+  $("#q").onkeydown=e=>{if(e.key==="Enter"&&!e.isComposing)ask();};
+  $("#clear").onclick=async()=>{await post("/api/chat/clear");first=true;render();};
+  try{const running=await render(); if(running) startPoll();}
+  catch(e){$("#err").textContent=e.message;}
+  const q=$("#q"); if(q&&innerWidth>640) q.focus();
 }
 
 /* ---------- 報告 ---------- */
@@ -988,6 +1133,7 @@ async function tabReports(){
     $("#report").innerHTML=`<h3>${esc(r.time)} / ${esc(r.trigger)}</h3>
       <p class="muted">質問: ${esc(r.question)}</p><pre>${esc(r.report)}</pre>
       <h3>使ったツール</h3><pre>${esc((r.tool_calls||[]).map(c=>c.name+" "+JSON.stringify(c.arguments)).join("\n")||"なし")}</pre>`;
+    $("#report").scrollIntoView({behavior:"smooth"});
   });
 }
 

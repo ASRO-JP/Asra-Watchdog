@@ -129,6 +129,24 @@ def main():
         req("/api/settings", {"watch_logs": []}, cookie=cookie, csrf=csrf)
         print("ok: 監視ログ未設定は案内メッセージ（HTTP 400にしない）")
 
+        # チャット履歴がサーバー側に残る（サイトを閉じて開き直しても復元）
+        code, d, _ = req("/api/chat", cookie=cookie)
+        assert code == 200, (code, d)
+        texts = [m.get("text") for m in d["messages"]]
+        assert "こんにちは" in texts and "ディスク容量は大丈夫？" in texts, texts
+        assert any(m["role"] == "assistant" and m.get("status") in
+                   ("queued", "running", "done", "error")
+                   for m in d["messages"]), d["messages"]
+        assert "active_jobs" in d, d
+        # 履歴クリア（進行中は残る）
+        code, d, _ = req("/api/chat/clear", {}, cookie=cookie, csrf=csrf)
+        assert code == 200 and d["ok"], (code, d)
+        code, d, _ = req("/api/chat", cookie=cookie)
+        assert all(m.get("status") in ("queued", "running")
+                   for m in d["messages"] if m["role"] == "assistant"), d
+        assert not any(m.get("text") == "こんにちは" for m in d["messages"]), d
+        print("ok: チャット履歴の保存・復元・クリア")
+
         # デモ注入（モデル未起動でも検知イベントは積まれる）
         code, d, _ = req("/api/demo/inject", {}, cookie=cookie, csrf=csrf)
         assert code == 200, (code, d)
