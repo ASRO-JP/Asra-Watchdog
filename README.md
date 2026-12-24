@@ -7,12 +7,31 @@
 - **システム**: 常駐監視 + 調査ループ + セットアップ画面/管理・チャット画面。詳細は [system/README.md](system/README.md)
 - **評価**: [docs/evaluation-v3.md](docs/evaluation-v3.md)（新規テスト144件で一致97.9%、誤報0%。すべて合成シナリオ）
 
-## クイックスタート
+## クイックスタート（コマンド1行）
 
-1. モデルGGUFを [Releases](../../releases) からダウンロードして `model/` に置く（Q4_K_M 推奨、2.32 GiB）
-2. llama.cpp の `llama-server` を用意する
-3. `cd system && ./start.sh`（試すだけなら `./start.sh --demo`）
-4. 初回起動でセットアップ画面が出る。公開範囲（デバイス内のみ / LAN）を選んで完了すると管理画面が開く
+```sh
+curl -fsSL https://raw.githubusercontent.com/ASRO-JP/Asra-Watchdog/main/install.sh | bash
+```
+
+依存確認 → システム配置（`~/asra-watchdog`、sudo不要）→ llama.cppビルド
+（既存の `llama-server` があればそれを使う）→ モデルGGUFを
+[Hugging Face](https://huggingface.co/ASRO-JP/Asra-Watchdog) からダウンロード
+（sha256検証付き）→ 起動まで進みます。初回はセットアップ画面
+（http://127.0.0.1:8765/）が出るので、公開範囲（デバイス内のみ / LAN）を選んでください。
+
+- モデルは初期設定で選べます: **Q4_K_M**（2.32 GiB・推奨、軽い）/
+  **Q8_0**（3.98 GiB・品質重視）。対話実行時はインストーラが聞き、
+  非対話時はQ4が既定です。ダウンロード中は進捗バーが表示されます
+  （セットアップ画面でもダウンロード状況を確認できます）
+- 要件: Linux、Python 3.9+、curl、cmake+git（llama-serverをビルドする場合）、
+  空き容量 約3GB（Q8選択時は約5GB）、メモリ 約4.25GB
+- オプション: `--dir <path>` 配置先変更 / `--model q4|q8` モデル選択 /
+  `--systemd` systemd登録（ここだけsudo使用）/
+  `--no-start` 起動しない / `--dry-run` 何をするか表示だけ
+- スクリプトを先に読みたい場合は `curl -fsSL .../install.sh | less` で確認できます
+
+手動で入れる場合は、モデルGGUFを `model/` に置き、`cd system && ./start.sh`
+（試すだけなら `./start.sh --demo`）。
 
 ## 安全設計
 
