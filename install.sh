@@ -176,6 +176,10 @@ if [ "$DRY" = 0 ] && command -v sha256sum >/dev/null; then
   echo "$MODEL_SHA256  $MODEL" | sha256sum -c - || { echo "sha256不一致。モデルを削除して再実行してください" >&2; exit 1; }
 fi
 
+# systemd ユニットのメモリ上限（llama-server 側 scope 上限 + Web UI 分）。
+# 超えたら Watchdog だけが落ち、ホスト全体を巻き込まない。
+case "$MODEL_KIND" in q8|Q8) UNIT_MEM_MAX=6656M;; *) UNIT_MEM_MAX=4608M;; esac
+
 # 4a. systemd user登録（任意。sudo不要、ログイン中/ linger有効時に常駐）
 if [ "$SYSTEMD_USER" = 1 ]; then
   UNIT_DIR="$HOME/.config/systemd/user"
@@ -186,6 +190,9 @@ After=network.target
 WorkingDirectory=$INSTALL_DIR/system
 ExecStart=/bin/bash $INSTALL_DIR/system/start.sh --foreground
 Restart=on-failure
+MemoryMax=$UNIT_MEM_MAX
+MemorySwapMax=0
+OOMScoreAdjust=500
 [Install]
 WantedBy=default.target"
   if [ "$DRY" = 1 ]; then echo "[dry-run] $UNIT を $UNIT_DIR/asra-watchdog.service へ登録し systemctl --user enable --now";
@@ -211,8 +218,11 @@ After=network.target
 [Service]
 User=$USER
 WorkingDirectory=$INSTALL_DIR/system
-ExecStart=/bin/bash $INSTALL_DIR/system/start.sh
+ExecStart=/bin/bash $INSTALL_DIR/system/start.sh --foreground
 Restart=on-failure
+MemoryMax=$UNIT_MEM_MAX
+MemorySwapMax=0
+OOMScoreAdjust=500
 [Install]
 WantedBy=multi-user.target"
   if [ "$DRY" = 1 ]; then echo "[dry-run] $UNIT を /etc/systemd/system/asra-watchdog.service へ";
