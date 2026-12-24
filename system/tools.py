@@ -7,12 +7,15 @@
 - 出力は上限文字数で切り詰め、モデルへの入力爆発を防ぐ。
 - demo モードではフィクスチャ（疑似ホストの応答）を返し、実コマンドは実行しない。
 """
+import json
 import os
 import re
 import socket
 import ssl
 import subprocess
 from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 MAX_OUT = 4000
 ALLOWED_LOG_DIRS = ["/var/log", os.path.expanduser("~/workspace/asra-log-investigator/system/demo")]
@@ -80,31 +83,221 @@ def process_top(sort="cpu"):
     return _run(["ps", "aux", "--sort=" + key])
 
 
+def _run_raw(argv, timeout=10):
+    """切り詰めなしで実行。(stdout, 成功したか) を返す。
+
+    listening_ports は「全体を4000字に切り詰めてから対象行を探す」と
+    待ち受けが多いホストで対象行が切り捨てられ、使われているポートを
+    not found と誤判定する。フィルタは必ず切り詰め前に行う。
+    """
+    try:
+        r = subprocess.run(argv, shell=False, capture_output=True,
+                           text=True, timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return "", False
+    if r.returncode != 0:
+        return (r.stdout or ""), False
+    return (r.stdout or ""), True
+
+
+def _ss_local_port(line):
+    """ss -tlnp の行からローカル側ポートを取り出す（ピア側は見ない）。"""
+    parts = line.split()
+    if len(parts) < 4 or parts[0] == "State":
+        return None
+    local = parts[3]
+    if ":" not in local:
+        return None
+    try:
+        return int(local.rsplit(":", 1)[1])
+    except ValueError:
+        return None
+
+
+def _proc_listen_sockets(port):
+    """(/proc/net/tcp{,6} で LISTEN 中の [(proto, local_addr, inode)], 読めたか)。"""
+    found, readable = [], False
+    for proto in ("tcp", "tcp6"):
+        try:
+            with open(f"/proc/net/{proto}") as f:
+                rows = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        readable = True
+        for row in rows:
+            fields = row.split()
+            # sl local rem st ... uid timeout inode
+            if len(fields) < 10 or fields[3] != "0A":  # 0A = LISTEN
+                continue
+            local = fields[1]
+            try:
+                if int(local.rsplit(":", 1)[1], 16) != port:
+                    continue
+            except (ValueError, IndexError):
+                continue
+            found.append((proto, _decode_proc_addr(local, proto),
+                          fields[9]))
+    return found, readable
+
+
+def _decode_proc_addr(local, proto):
+    hex_ip, _, hex_port = local.rpartition(":")
+    try:
+        port = int(hex_port, 16)
+        if proto == "tcp" and len(hex_ip) == 8:
+            ip = ".".join(str(int(hex_ip[i:i + 2], 16))
+                          for i in (6, 4, 2, 0))
+            return f"{ip}:{port}"
+        if proto == "tcp6" and len(hex_ip) == 32:
+            raw = b"".join(bytes.fromhex(hex_ip[i:i + 8])[::-1]
+                           for i in range(0, 32, 8))
+            return f"[{socket.inet_ntop(socket.AF_INET6, raw)}]:{port}"
+    except (ValueError, OSError):
+        pass
+    return f"*:{port}" if hex_port else "*"
+
+
+def _inode_owners(inodes):
+    """socket inode -> (pid, プロセス名)。権限で読めないプロセスは飛ばす。"""
+    wanted = {str(i) for i in inodes}
+    owners = {}
+    try:
+        pids = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return owners
+    for pid in pids:
+        if len(owners) >= len(wanted):
+            break
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue  # 他ユーザーのプロセス等（権限不足）
+        for fd in fds:
+            try:
+                target = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            m = re.fullmatch(r"socket:\[(\d+)\]", target)
+            if m and m.group(1) in wanted and m.group(1) not in owners:
+                try:
+                    with open(f"/proc/{pid}/comm") as f:
+                        name = f.read().strip() or "unknown"
+                except OSError:
+                    name = "unknown"
+                owners[m.group(1)] = (int(pid), name)
+    return owners
+
+
+def _self_owner(port):
+    """管理画面自身（自プロセス/pidfile+config）がそのポートか照合する。"""
+    try:
+        with open(os.path.join(HERE, "config.json")) as f:
+            cfg_port = int(json.load(f).get("port"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if cfg_port != port:
+        return None
+    for pidfile in ("webui.pid", "llama.pid"):
+        try:
+            with open(os.path.join(HERE, pidfile)) as f:
+                pid = int(f.read().strip())
+            with open(f"/proc/{pid}/comm") as f:
+                name = f.read().strip() or "python3"
+            return pid, name
+        except (OSError, ValueError):
+            continue
+    # pidfile が無くても、このツールを実行している管理画面プロセス自身
+    try:
+        with open("/proc/self/comm") as f:
+            return os.getpid(), f.read().strip() or "python3"
+    except OSError:
+        return os.getpid(), "python3"
+
+
 def listening_ports(port=None):
-    out = _run(["ss", "-tlnp"])
+    out, ss_ok = _run_raw(["ss", "-tlnp"])
     if port is None:
-        return out
+        if ss_ok and out.strip():
+            return _clip(out)
+        # ss が使えない環境では /proc の LISTEN 一覧を返す
+        lines = []
+        for proto in ("tcp", "tcp6"):
+            try:
+                with open(f"/proc/net/{proto}") as f:
+                    rows = f.read().splitlines()[1:]
+            except OSError:
+                continue
+            for row in rows:
+                fields = row.split()
+                if len(fields) >= 10 and fields[3] == "0A":
+                    lines.append(
+                        f"LISTEN {proto} "
+                        f"{_decode_proc_addr(fields[1], proto)} "
+                        f"inode={fields[9]}")
+        return _clip("\n".join(lines) if lines else
+                     "(listening ports unavailable: ss and /proc failed)")
     try:
         port = int(port)
     except (TypeError, ValueError):
         return "(invalid port)"
     if not 1 <= port <= 65535:
         return "(invalid port)"
-    lines = [ln for ln in out.splitlines()
-             if re.search(r"[:\]]%d(?:\s|$)" % port, ln)]
-    if not lines:
-        return f"port {port}: listening process not found\n{out}"
-    # プロセス名を先頭に明示し、モデルが結論に含めやすくする
-    summary = []
-    for ln in lines:
-        m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', ln)
-        if m:
-            summary.append(
-                f"port {port}: process={m.group(1)} pid={m.group(2)}")
-    header = "\n".join(summary) if summary else (
-        f"port {port}: listening, but process name unavailable "
-        "(permission?)")
-    return header + "\n" + "\n".join(lines)
+
+    # 1. ss 出力を切り詰める前に、ローカル側ポート一致の行だけ拾う
+    lines = [ln for ln in out.splitlines() if _ss_local_port(ln) == port]
+    if lines:
+        summary = []
+        for ln in lines:
+            m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', ln)
+            if m:
+                summary.append(
+                    f"port {port}: process={m.group(1)} pid={m.group(2)}")
+        header = "\n".join(summary) if summary else (
+            f"port {port}: 使用中（プロセス名不明）listening, but "
+            "process name unavailable (permission?)")
+        return _clip(header + "\n" + "\n".join(lines))
+
+    # 2. ss で見つからなければ /proc/net/tcp{,6} の LISTEN を走査
+    sockets, proc_ok = _proc_listen_sockets(port)
+    if sockets:
+        owners = _inode_owners([inode for _, _, inode in sockets])
+        summary, evidence = [], []
+        for proto, addr, inode in sockets:
+            owner = owners.get(str(inode))
+            if owner:
+                pid, name = owner
+                summary.append(f"port {port}: process={name} pid={pid}")
+                evidence.append(
+                    f'LISTEN {proto} {addr} users:(("{name}",pid={pid}))')
+            else:
+                evidence.append(f"LISTEN {proto} {addr} inode={inode}")
+        if not summary:
+            # inode の持ち主が権限で辿れなくても、自管理画面かは照合する
+            self_owner = _self_owner(port)
+            if self_owner:
+                pid, name = self_owner
+                summary.append(f"port {port}: process={name} pid={pid} "
+                               "(この管理画面自身)")
+                evidence.append(
+                    f'LISTEN *:{port} users:(("{name}",pid={pid}))')
+        header = "\n".join(summary) if summary else (
+            f"port {port}: 使用中（プロセス名不明）listening, but "
+            "process name unavailable (permission?)")
+        return _clip(header + "\n" + "\n".join(evidence))
+
+    # 3. 自管理画面のポートなのに ss/proc で拾えない場合の最終照合
+    self_owner = _self_owner(port)
+    if self_owner:
+        pid, name = self_owner
+        return (f"port {port}: process={name} pid={pid} "
+                f"(この管理画面自身)\n"
+                f'LISTEN *:{port} users:(("{name}",pid={pid}))')
+
+    # 4. not found は、ss と /proc の両方で本当に無かった時だけ
+    if ss_ok and proc_ok:
+        return f"port {port}: listening process not found"
+    return (f"port {port}: 使用中かどうか確認できませんでした "
+            "(ss / /proc のどちらかが読めませんでした)")
 
 
 def cert_expiry(domain):

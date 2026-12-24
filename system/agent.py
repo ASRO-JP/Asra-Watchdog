@@ -255,6 +255,13 @@ def _port_finding(question, tool_results):
         if r["name"] != "listening_ports":
             continue
         for line in str(r["result"]).splitlines():
+            # 要約行（port N: process=名前 pid=123）も根拠として拾う
+            sm = re.match(r"port %d: process=(\S+) pid=(\d+)" % port,
+                          line.strip())
+            if sm:
+                finding["line"] = line.strip()
+                finding["process"], finding["pid"] = sm.group(1), sm.group(2)
+                return finding
             # ローカルアドレス側の :port に一致する行だけを対象にする
             if not re.search(r"[:\]]%d(?:\s|$)" % port, line):
                 continue

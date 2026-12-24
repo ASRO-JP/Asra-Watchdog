@@ -289,6 +289,96 @@ def main():
     assert_clean(report)
     print("ok: 大きいツール結果でも履歴は2000字程度に抑えられる")
 
+    # 14. listening_ports: 切り詰め前にフィルタする（実機の not found 誤判定）
+    import tools
+
+    def with_mocks(ss_out, ss_ok, proc, self_owner, fn):
+        orig = (tools._run_raw, tools._proc_listen_sockets,
+                tools._self_owner, tools._inode_owners)
+        tools._run_raw = lambda argv, timeout=10: (ss_out, ss_ok)
+        tools._proc_listen_sockets = lambda port: proc
+        tools._self_owner = lambda port: self_owner
+        tools._inode_owners = lambda inodes: {}
+        try:
+            return fn()
+        finally:
+            (tools._run_raw, tools._proc_listen_sockets,
+             tools._self_owner, tools._inode_owners) = orig
+
+    header = "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n"
+    filler = "".join(
+        f'LISTEN 0 128 0.0.0.0:{20000 + i} 0.0.0.0:* '
+        f'users:(("filler{i}",pid={1000 + i},fd=3))\n' for i in range(200))
+    assert len(header + filler) > 4000  # 旧実装では対象行が切り捨てられた
+    result = with_mocks(header + filler + SS_LINE + "\n", True,
+                        ([], True), None,
+                        lambda: listening_ports(port=12345))
+    assert "process=python3 pid=4242" in result, result
+    assert "not found" not in result, result
+    print("ok: ss出力が長くても対象ポート行を切り捨てない")
+
+    # プロセス名が取れない（権限）場合も「使用中」と分かる
+    result = with_mocks(
+        header + "LISTEN 0 5 192.168.3.54:12345 0.0.0.0:*\n", True,
+        ([], True), None, lambda: listening_ports(port=12345))
+    assert "使用中（プロセス名不明）" in result, result
+    assert "not found" not in result, result
+    print("ok: プロセス名不明でも使用中と報告する")
+
+    # ピア側だけ一致する行は対象にしない → 本当に無ければ not found
+    result = with_mocks(
+        header + "LISTEN 0 5 0.0.0.0:22 192.168.3.54:12345\n", True,
+        ([], True), None, lambda: listening_ports(port=12345))
+    assert result == "port 12345: listening process not found", result
+    print("ok: ピア側一致は数えず、無い時だけ not found")
+
+    # ss で拾えなくても /proc の LISTEN で使用中を検出する
+    result = with_mocks(header, True,
+                        ([("tcp", "0.0.0.0:12345", "999")], True), None,
+                        lambda: listening_ports(port=12345))
+    assert "使用中（プロセス名不明）" in result, result
+    assert "0.0.0.0:12345" in result, result
+    # 自管理画面（pidfile/config 照合）ならプロセス名まで出す
+    result = with_mocks(header, True,
+                        ([("tcp", "0.0.0.0:12345", "999")], True),
+                        (4242, "python3"),
+                        lambda: listening_ports(port=12345))
+    assert "process=python3 pid=4242" in result, result
+    assert "この管理画面自身" in result, result
+    print("ok: /proc フォールバックと自プロセス照合")
+
+    # ss も /proc も読めない時は not found と断定しない
+    result = with_mocks("", False, ([], False), None,
+                        lambda: listening_ports(port=12345))
+    assert "not found" not in result and "確認できません" in result, result
+    print("ok: 確認できない時は not found と言わない")
+
+    # 実ソケット: 自分で bind したポートは実ツールで見つかる
+    import socket as _socket
+    srv = _socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    try:
+        real_port = srv.getsockname()[1]
+        result = listening_ports(port=real_port)
+        assert "not found" not in result, result
+        assert f"port {real_port}:" in result, result
+        assert ("process=" in result or "使用中" in result), result
+    finally:
+        srv.close()
+    print("ok: 実bindしたポートを検出する")
+
+    # agent フォールバックは要約行だけでもプロセス名を拾う
+    client = FakeClient([TOOL_CALL])
+    judgement, report, _ = investigate(
+        client,
+        FakeToolBox(result="port 12345: process=python3 pid=4242 "
+                           "(この管理画面自身)"),
+        "12345ポートは何が使ってる？", max_steps=3, log=lambda s: None)
+    assert judgement == "正常" and "python3" in report, report
+    assert "4242" in report, report
+    print("ok: 要約行からもフォールバック報告にプロセス名が入る")
+
     print("\nALL PASS")
 
 
