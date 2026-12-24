@@ -28,8 +28,14 @@ curl -fsSL https://raw.githubusercontent.com/ASRO-JP/Asra-Watchdog/main/install.
 - 要件: Linux、Python 3.9+、curl、cmake+git（llama-serverをビルドする場合）、
   空き容量 約3GB（Q8選択時は約5GB）、メモリ 約4.25GB
 - オプション: `--dir <path>` 配置先変更 / `--model q4|q8` モデル選択 /
+  `--daemon` 常駐起動（既定。ターミナルを閉じても動く）/ `--foreground` その場で起動 /
+  `--systemd-user` systemd userサービス登録（sudo不要）/
   `--systemd` systemd登録（ここだけsudo使用）/
   `--no-start` 起動しない / `--dry-run` 何をするか表示だけ
+- 停止・状態確認: `bash ~/asra-watchdog/system/start.sh stop` / `status` / `restart`
+- 管理画面の設定タブで変更できます: 何分に1回チェックするか（0/1/5/15/30/60分）、
+  結果を毎回送るか異常時だけか、異常時に原因まで探しに行くか（ON/OFF）、
+  常駐するか、使うモデル（Q4/Q8。未ダウンロードなら進捗バー付きで取得して切り替え）
 - スクリプトを先に読みたい場合は `curl -fsSL .../install.sh | less` で確認できます
 
 手動で入れる場合は、モデルGGUFを `model/` に置き、`cd system && ./start.sh`
