@@ -39,7 +39,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from agent import LlamaClient, investigate
+from agent import LlamaClient, clean_report, investigate
 from tools import ToolBox
 from watcher import PATTERNS, COOLDOWN_SEC, save_report, REPORTS
 
@@ -212,7 +212,8 @@ class App:
             try:
                 judgement, report, _ = investigate(
                     client, toolbox, job["question"],
-                    log=lambda s: job["steps"].append(s))
+                    log=lambda s: job["steps"].append(clean_report(s)))
+                report = clean_report(report)
             except Exception as e:  # noqa: BLE001
                 job["status"] = "error"
                 job["report"] = f"調査中にエラー: {e}"
@@ -300,7 +301,11 @@ class App:
             return None
         try:
             with open(os.path.join(REPORTS, name), encoding="utf-8") as f:
-                return json.load(f)
+                d = json.load(f)
+            # 旧報告に生タグが残っていても画面には出さない
+            if isinstance(d.get("report"), str):
+                d["report"] = clean_report(d["report"])
+            return d
         except (OSError, json.JSONDecodeError):
             return None
 

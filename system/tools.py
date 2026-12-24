@@ -80,8 +80,31 @@ def process_top(sort="cpu"):
     return _run(["ps", "aux", "--sort=" + key])
 
 
-def listening_ports():
-    return _run(["ss", "-tlnp"])
+def listening_ports(port=None):
+    out = _run(["ss", "-tlnp"])
+    if port is None:
+        return out
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return "(invalid port)"
+    if not 1 <= port <= 65535:
+        return "(invalid port)"
+    lines = [ln for ln in out.splitlines()
+             if re.search(r"[:\]]%d(?:\s|$)" % port, ln)]
+    if not lines:
+        return f"port {port}: listening process not found\n{out}"
+    # プロセス名を先頭に明示し、モデルが結論に含めやすくする
+    summary = []
+    for ln in lines:
+        m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', ln)
+        if m:
+            summary.append(
+                f"port {port}: process={m.group(1)} pid={m.group(2)}")
+    header = "\n".join(summary) if summary else (
+        f"port {port}: listening, but process name unavailable "
+        "(permission?)")
+    return header + "\n" + "\n".join(lines)
 
 
 def cert_expiry(domain):
