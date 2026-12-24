@@ -46,6 +46,11 @@ from watcher import PATTERNS, COOLDOWN_SEC, save_report, REPORTS
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("ASRA_CONFIG", os.path.join(HERE, "config.json"))
 DEFAULT_PORT = 8765
+MODELS = {
+    "q4": {"file": "asra-log-investigator-v3-Q4_K_M.gguf", "label": "Q4_K_M", "bytes": 2497287872},
+    "q8": {"file": "asra-log-investigator-v3-Q8_0.gguf", "label": "Q8_0", "bytes": 4280412352},
+}
+MODEL_DIR = os.environ.get("ASRA_MODEL_DIR", os.path.join(os.path.dirname(HERE), "model"))
 REPORT_NAME_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9_-]+\.json$")
 
 
@@ -310,6 +315,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif u.path == "/api/state":
             self.api_state()
+        elif u.path == "/api/model-status":
+            self.api_model_status()
         elif u.path == "/api/reports":
             if not self.authed():
                 return self.send_json({"error": "unauthorized"}, 401)
@@ -370,8 +377,23 @@ class Handler(BaseHTTPRequestHandler):
             "watcher_logs": APP.watcher_logs,
             "model_ok": APP.model_health() if cfg else None,
             "llama_url": APP.llama_url,
+            "model_kind": (cfg or {}).get("model_kind", "q4"),
             "uptime_sec": int(time.time() - APP.started_at),
         })
+
+    def api_model_status(self):
+        out = {}
+        for kind, m in MODELS.items():
+            full = os.path.join(MODEL_DIR, m["file"])
+            part = full + ".part"
+            done = os.path.getsize(full) if os.path.exists(full) else 0
+            partial = os.path.getsize(part) if os.path.exists(part) else 0
+            got = done or partial
+            out[kind] = {"label": m["label"], "file": m["file"],
+                         "bytes_total": m["bytes"], "bytes_got": got,
+                         "percent": min(100, round(got * 100 / m["bytes"], 1)) if m["bytes"] else 0,
+                         "ready": bool(done), "downloading": bool(partial and not done)}
+        self.send_json({"models": out})
 
     def api_setup(self, data):
         if APP.config:
@@ -390,6 +412,9 @@ class Handler(BaseHTTPRequestHandler):
                 {"error": "LAN公開では管理パスワード（6文字以上）が必須です"}, 400)
         if password and len(password) < 6:
             return self.send_json({"error": "パスワードは6文字以上にしてください"}, 400)
+        model_kind = data.get("model_kind") or "q4"
+        if model_kind not in MODELS:
+            return self.send_json({"error": "モデルは q4 か q8 を選んでください"}, 400)
         watch_logs = [str(p).strip() for p in (data.get("watch_logs") or []) if str(p).strip()]
         cfg = {
             "setup_done": True,
@@ -397,6 +422,7 @@ class Handler(BaseHTTPRequestHandler):
             "port": port,
             "password": hash_password(password) if password else None,
             "watch_logs": watch_logs,
+            "model_kind": model_kind,
             "demo": bool(data.get("demo")) or APP.demo_override,
             "llama_url": "http://127.0.0.1:8080",
             "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -629,17 +655,38 @@ function viewSetup(){
   <div class="warnbox" id="lan-warn">⚠ LAN公開にすると、同じネットワークにいる人は誰でも
   この管理画面にアクセスを試みられます。管理パスワードが必須になります。
   インターネットに直接公開はしないでください（ルーターのポート開放はしない）。</div>
-  <h3>2. 管理パスワード</h3>
+  <h3>2. 使うモデル</h3>
+  <div class="radio sel" id="m-q4"><div><b>Q4_K_M（推奨）</b>
+    <span>2.32 GiB。軽くて速い。まずはこちら。</span></div></div>
+  <div class="radio" id="m-q8"><div><b>Q8_0（品質重視）</b>
+    <span>3.98 GiB。重い分、量子化の劣化が小さい。</span></div></div>
+  <div id="dl-wrap" style="margin:10px 0">
+    <div class="muted" id="dl-label">モデルダウンロード状況を確認中…</div>
+    <div style="height:14px;background:#8883;border-radius:7px;overflow:hidden;margin-top:6px">
+      <div id="dl-bar" style="height:100%;width:0%;background:var(--accent);transition:width .5s"></div>
+    </div>
+  </div>
+  <h3>3. 管理パスワード</h3>
   <label id="pw-label">パスワード（デバイス内のみの場合は省略可）</label>
   <input type="password" id="pw" autocomplete="new-password" placeholder="6文字以上">
-  <h3>3. 監視するログファイル（1行に1つ、後から変更可）</h3>
+  <h3>4. 監視するログファイル（1行に1つ、後から変更可）</h3>
   <textarea id="logs" rows="3" placeholder="/var/log/nginx/access.log&#10;/var/log/app.log"></textarea>
   <label><input type="checkbox" id="demo" style="width:auto" ${S.demo?"checked":""}>
   デモモード（疑似ログ・疑似ホストで試す。実コマンドは実行しません）</label>
   <label>ポート</label><input id="port" type="number" value="${S.port}">
   <div class="row" style="margin-top:16px"><button id="go">セットアップ完了 → 管理画面へ</button></div>
   <div class="err" id="err"></div></div>`;
-  let bind="local";
+  let bind="local", model_kind="q4";
+  const pickModel=k=>{model_kind=k;$("#m-q4").classList.toggle("sel",k==="q4");
+    $("#m-q8").classList.toggle("sel",k==="q8");pollDl();};
+  $("#m-q4").onclick=()=>pickModel("q4"); $("#m-q8").onclick=()=>pickModel("q8");
+  const pollDl=async()=>{try{const d=await api("/api/model-status");const m=d.models[model_kind];
+    $("#dl-bar").style.width=m.percent+"%";
+    $("#dl-label").textContent=m.ready?`${m.label} ダウンロード完了（${m.percent}%）`
+      :m.downloading?`${m.label} ダウンロード中… ${m.percent}%（${(m.bytes_got/1073741824).toFixed(2)} / ${(m.bytes_total/1073741824).toFixed(2)} GiB）`
+      :`${m.label} は未ダウンロード（install.sh --model ${model_kind} で取得）`;
+  }catch(e){}};
+  pollDl(); const dlTimer=setInterval(()=>{if(!document.body.contains($("#dl-bar"))){clearInterval(dlTimer);return;}pollDl();},2000);
   const pick=b=>{bind=b;$("#r-local").classList.toggle("sel",b==="local");
     $("#r-lan").classList.toggle("sel",b==="lan");
     $("#lan-warn").style.display=b==="lan"?"block":"none";
@@ -648,7 +695,7 @@ function viewSetup(){
   $("#go").onclick=async()=>{
     $("#go").disabled=true; $("#err").textContent="";
     try{
-      const d=await post("/api/setup",{bind,password:$("#pw").value,
+      const d=await post("/api/setup",{bind,model_kind,password:$("#pw").value,
         port:+$("#port").value,demo:$("#demo").checked,
         watch_logs:$("#logs").value.split("\n").map(s=>s.trim()).filter(Boolean)});
       $("#app").innerHTML=`<div class="card"><h2>セットアップ完了</h2>
