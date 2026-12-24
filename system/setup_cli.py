@@ -121,6 +121,20 @@ def main():
         if not os.path.isfile(p):
             print(f"  注意: {p} は今は存在しません（設定には入れます）")
 
+    # 6. 常駐 / 定期チェック（後から管理画面の設定でも変更可）
+    i = choose("ターミナルを閉じても常駐させますか？", [
+        ("常駐する", "推奨。閉じても監視が続く"),
+        ("常駐しない", "ターミナルで起動している間だけ"),
+    ])
+    daemon = i == 0
+    i = choose("何分に1回チェックしますか？", [
+        ("15分に1回", "推奨"),
+        ("5分に1回", "こまめ"),
+        ("30分に1回", "ゆっくり"),
+        ("チェックしない", "ログ検知のみ"),
+    ], default=1)
+    check_interval_min = [15, 5, 30, 0][i]
+
     cfg = {
         "setup_done": True,
         "bind": bind,
@@ -128,6 +142,10 @@ def main():
         "password": hash_password(password) if password else None,
         "watch_logs": watch_logs,
         "model_kind": model_kind,
+        "daemon": daemon,
+        "check_interval_min": check_interval_min,
+        "report_mode": "anomaly",
+        "deep_dive": True,
         "demo": False,
         "llama_url": "http://127.0.0.1:8080",
         "created_at": datetime.now().isoformat(timespec="seconds"),

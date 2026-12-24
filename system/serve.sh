@@ -3,7 +3,16 @@
 # 使い方: ./serve.sh [モデルパス] [ポート]
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-MODEL="${1:-$(ls "$HERE"/../model/*Q4_K_M.gguf "$HERE"/../model/*.gguf 2>/dev/null | head -1)}"
+if [ -n "${1:-}" ]; then
+  MODEL="$1"
+else
+  # 設定で選ばれたモデル（config.json の model_kind）を優先する
+  KIND="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("model_kind","q4"))' "$HERE/config.json" 2>/dev/null || echo q4)"
+  case "$KIND" in
+    q8) MODEL="$(ls "$HERE"/../model/*Q8_0.gguf "$HERE"/../model/*.gguf 2>/dev/null | head -1 || true)";;
+    *)  MODEL="$(ls "$HERE"/../model/*Q4_K_M.gguf "$HERE"/../model/*.gguf 2>/dev/null | head -1 || true)";;
+  esac
+fi
 PORT="${2:-8080}"
 LLAMA_SERVER="$(ls "$HERE"/build/bin/llama-server 2>/dev/null || command -v llama-server || ls "$HERE"/../model/work/llama.cpp/build/bin/llama-server 2>/dev/null || true)"
 if [ -z "${MODEL:-}" ] || [ ! -f "$MODEL" ]; then

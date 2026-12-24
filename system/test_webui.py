@@ -34,7 +34,14 @@ def req(path, data=None, cookie=None, csrf=None, ui=True):
 
 def main():
     tmp = tempfile.mkdtemp(prefix="asra-webui-test-")
-    env = dict(os.environ, ASRA_CONFIG=os.path.join(tmp, "config.json"))
+    model_dir = os.path.join(tmp, "model")
+    os.makedirs(model_dir)
+    for name in ("asra-log-investigator-v3-Q4_K_M.gguf",
+                 "asra-log-investigator-v3-Q8_0.gguf"):
+        with open(os.path.join(model_dir, name), "wb") as f:
+            f.write(b"fake-gguf")
+    env = dict(os.environ, ASRA_CONFIG=os.path.join(tmp, "config.json"),
+               ASRA_MODEL_DIR=model_dir)
     proc = subprocess.Popen(
         [sys.executable, os.path.join(HERE, "webui.py"), "--demo", "--port", str(PORT)],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -103,6 +110,42 @@ def main():
         with open(env["ASRA_CONFIG"], encoding="utf-8") as f:
             assert "testpass1" not in f.read()
         print("ok: 設定保存 / パスワードはハッシュ保存")
+
+        # 定期チェック/通知/深掘り/常駐の設定が保存され state に出る
+        code, d, _ = req("/api/settings",
+                         {"check_interval_min": 5, "report_mode": "always",
+                          "deep_dive": False, "daemon": True},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200, (code, d)
+        code, state, _ = req("/api/state", cookie=cookie)
+        assert state["check_interval_min"] == 5, state
+        assert state["report_mode"] == "always", state
+        assert state["deep_dive"] is False, state
+        assert state["daemon"] is True, state
+        with open(env["ASRA_CONFIG"], encoding="utf-8") as f:
+            saved = json.load(f)
+        assert saved["check_interval_min"] == 5 and saved["deep_dive"] is False
+        # 不正な間隔/通知モードは拒否
+        code, d, _ = req("/api/settings", {"check_interval_min": 7},
+                         cookie=cookie, csrf=csrf)
+        assert code == 400, (code, d)
+        code, d, _ = req("/api/settings", {"report_mode": "sometimes"},
+                         cookie=cookie, csrf=csrf)
+        assert code == 400, (code, d)
+        print("ok: 定期チェック/通知/深掘り/常駐の設定保存と検証")
+
+        # モデル切替（DL済みならサイトから切り替えられ config に残る）
+        code, d, _ = req("/api/model-status", cookie=cookie)
+        assert code == 200 and d["models"]["q8"]["ready"], (code, d)
+        code, d, _ = req("/api/model", {"model_kind": "q9"},
+                         cookie=cookie, csrf=csrf)
+        assert code == 400, (code, d)
+        code, d, _ = req("/api/model", {"model_kind": "q8"},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200 and d["model_kind"] == "q8", (code, d)
+        with open(env["ASRA_CONFIG"], encoding="utf-8") as f:
+            assert json.load(f)["model_kind"] == "q8"
+        print("ok: サイトからモデル切替（Q4→Q8、config保持）")
 
         # 挨拶は調査せず定型返信（ジョブを作らない）
         code, d, _ = req("/api/ask", {"question": "こんにちは"},
