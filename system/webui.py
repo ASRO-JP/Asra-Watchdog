@@ -31,9 +31,13 @@ import json
 import os
 import re
 import secrets
+import signal
 import socket
+import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,8 +51,22 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("ASRA_CONFIG", os.path.join(HERE, "config.json"))
 DEFAULT_PORT = 8765
 MODELS = {
-    "q4": {"file": "asra-log-investigator-v3-Q4_K_M.gguf", "label": "Q4_K_M", "bytes": 2497287872},
-    "q8": {"file": "asra-log-investigator-v3-Q8_0.gguf", "label": "Q8_0", "bytes": 4280412352},
+    "q4": {"file": "asra-log-investigator-v3-Q4_K_M.gguf", "label": "Q4_K_M",
+           "bytes": 2497287872,
+           "sha256": "793defef4b3d2f9cd417774bc6c6886f6cc90aabfb4403e19591ba3b7b111e58"},
+    "q8": {"file": "asra-log-investigator-v3-Q8_0.gguf", "label": "Q8_0",
+           "bytes": 4280412352,
+           "sha256": "55d8237dc98d65345e3f1c05d64b36f87b4c42d2e4eb6f220ac36baf3b29865c"},
+}
+HF_BASE = os.environ.get(
+    "ASRA_HF_BASE", "https://huggingface.co/ASRA-JP/Asra-Watchdog/resolve/main")
+CHECK_INTERVALS = (0, 1, 5, 15, 30, 60)
+# 定期チェック/通知/深掘りの既定値（config.json に無い旧設定にも適用）
+SETTING_DEFAULTS = {
+    "check_interval_min": 15,   # 何分に1回チェックするか（0=しない）
+    "report_mode": "anomaly",   # always=毎回結果を送る / anomaly=異常時だけ
+    "deep_dive": True,          # 異常時に原因まで探しに行くか
+    "daemon": True,             # ターミナルを閉じても常駐するか（start.sh が参照）
 }
 MODEL_DIR = os.environ.get("ASRA_MODEL_DIR", os.path.join(os.path.dirname(HERE), "model"))
 REPORT_NAME_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9_-]+\.json$")
@@ -169,6 +187,15 @@ class App:
         self._health_cache = (0.0, False)
         self.chat_lock = threading.Lock()
         self.chat = self._load_chat()  # サイトを閉じても残るチャット履歴
+        self.model_dl = {}          # kind -> {status,error,percent}
+        self.last_check_at = None   # 定期チェック最終実行時刻
+        self.next_check_at = None
+        self._scheduler_stop = threading.Event()
+        threading.Thread(target=self._scheduler_loop, daemon=True).start()
+
+    def setting(self, name):
+        cfg = self.config or {}
+        return cfg.get(name, SETTING_DEFAULTS.get(name))
 
     # ---- チャット履歴（ファイル保存。開き直しても復元できる）
     def _load_chat(self):
@@ -254,11 +281,12 @@ class App:
         return ToolBox()
 
     # ---- 調査ジョブ（チャット質問 / 自動検知 共通）
-    def start_job(self, trigger, question, chat_msg_id=None):
+    def start_job(self, trigger, question, chat_msg_id=None, notify_mode="always"):
         job_id = secrets.token_hex(6)
         job = {"id": job_id, "trigger": trigger, "question": question,
                "status": "queued", "steps": [], "judgement": None,
                "report": None, "report_file": None, "chat_msg_id": chat_msg_id,
+               "notify_mode": notify_mode,
                "created": datetime.now().strftime("%H:%M:%S"),
                "created_at": time.time()}
         self.jobs[job_id] = job
@@ -270,6 +298,19 @@ class App:
             self.chat_update(job["chat_msg_id"], status=job["status"],
                              steps=list(job["steps"]), report=job.get("report"),
                              judgement=job.get("judgement"))
+            return
+        # チャットに紐付いていないジョブ（定期チェック等）:
+        # 「毎回送る」なら常に、「異常時だけ」なら正常以外（エラー含む）だけ送る
+        if job.get("notify_mode") == "anomaly" and \
+                job["status"] == "done" and job.get("judgement") == "正常":
+            return
+        label = "定期チェック" if job["trigger"] == "periodic" else job["trigger"]
+        self.chat_add({"id": secrets.token_hex(6), "role": "assistant",
+                       "text": f"{label}: {job['question']}",
+                       "status": job["status"], "steps": list(job["steps"]),
+                       "judgement": job.get("judgement"),
+                       "report": job.get("report"), "job_id": job["id"],
+                       "time": datetime.now().strftime("%H:%M")})
 
     def _job_step(self, job, s):
         job["steps"].append(clean_report(s))
@@ -307,6 +348,181 @@ class App:
             job["report_file"] = os.path.basename(path)[:-3] + ".json"
             job["status"] = "done"
             self._finish_chat(job)
+
+    # ---- 定期チェック（何分に1回かは設定。結果の送り方は report_mode）
+    def _scheduler_loop(self):
+        # 起動直後は走らせず、設定間隔ごとにチェックする。設定変更は次回から反映。
+        while not self._scheduler_stop.wait(5):
+            if not self.config:
+                continue
+            interval_min = self.setting("check_interval_min") or 0
+            # テスト/調整用に秒指定があれば優先（画面からは分単位のみ）
+            interval_sec = (self.config or {}).get("check_interval_sec") \
+                or interval_min * 60
+            if not interval_sec:
+                self.next_check_at = None
+                continue
+            now = time.time()
+            if self.next_check_at is None:
+                self.next_check_at = now + interval_sec
+                continue
+            if now < self.next_check_at:
+                continue
+            self.next_check_at = now + interval_sec
+            if any(j["trigger"] == "periodic" and j["status"] in ("queued", "running")
+                   for j in self.jobs.values()):
+                continue  # 前回がまだ終わっていない
+            self.last_check_at = now
+            self.start_job(
+                "periodic",
+                "定期チェック: サーバーの状態（ディスク容量、メモリ、"
+                "サービスの停止、直近のエラー）を確認して判定してください",
+                notify_mode=self.setting("report_mode"))
+
+    # ---- モデル切替（未DLなら取得してから llama-server を再起動）
+    def switch_model(self, kind):
+        """(ok, message) を返す。DLが必要なら裏で取得し、完了後に切替。"""
+        if kind not in MODELS:
+            return False, "モデルは q4 か q8 を選んでください"
+        if (self.config or {}).get("model_kind") == kind and \
+                os.path.isfile(os.path.join(MODEL_DIR, MODELS[kind]["file"])):
+            return True, f"既に {MODELS[kind]['label']} を使っています"
+        if self.model_dl.get(kind, {}).get("status") == "downloading":
+            return True, f"{MODELS[kind]['label']} をダウンロード中です"
+        path = os.path.join(MODEL_DIR, MODELS[kind]["file"])
+        if os.path.isfile(path):
+            return True, self._apply_model(kind)
+        self.model_dl[kind] = {"status": "downloading", "error": None, "percent": 0}
+        threading.Thread(target=self._download_and_apply, args=(kind,),
+                         daemon=True).start()
+        return True, (f"{MODELS[kind]['label']} をダウンロードしています。"
+                      "終わったら自動で切り替えます")
+
+    def _download_and_apply(self, kind):
+        m = MODELS[kind]
+        os.makedirs(MODEL_DIR, exist_ok=True)
+        dest = os.path.join(MODEL_DIR, m["file"])
+        part = dest + ".part"
+        try:
+            have = os.path.getsize(part) if os.path.exists(part) else 0
+            req = urllib.request.Request(
+                f"{HF_BASE}/{m['file']}",
+                headers={"User-Agent": "asra-watchdog"})
+            if have:
+                req.add_header("Range", f"bytes={have}-")
+            try:
+                resp = urllib.request.urlopen(req)
+            except urllib.error.HTTPError as e:
+                if e.code != 416:
+                    raise
+                resp = None  # .part が既に全部ある
+            if resp is not None:
+                if have and resp.status != 206:
+                    have = 0
+                total = have + int(resp.headers.get("Content-Length") or 0) \
+                    or m["bytes"]
+                done = have
+                with open(part, "ab" if have else "wb") as f:
+                    while True:
+                        chunk = resp.read(1 << 20)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        self.model_dl[kind]["percent"] = \
+                            min(100, round(done * 100 / total, 1))
+            # sha256 検証（壊れたモデルで起動しない）
+            h = hashlib.sha256()
+            with open(part, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            if h.hexdigest() != m["sha256"]:
+                os.remove(part)
+                raise ValueError("sha256 が一致しません。もう一度試してください")
+            os.replace(part, dest)
+            self.model_dl[kind] = {"status": "done", "error": None, "percent": 100}
+            msg = self._apply_model(kind)
+            self.chat_add({"id": secrets.token_hex(6), "role": "assistant",
+                           "text": msg, "status": "done", "steps": [],
+                           "judgement": None, "report": None,
+                           "time": datetime.now().strftime("%H:%M")})
+        except Exception as e:  # noqa: BLE001
+            self.model_dl[kind] = {"status": "error", "error": str(e),
+                                   "percent": self.model_dl.get(kind, {}).get("percent", 0)}
+
+    def _apply_model(self, kind):
+        self.config["model_kind"] = kind
+        save_config(self.config)
+        ok, detail = self._restart_llama(kind)
+        label = MODELS[kind]["label"]
+        if ok:
+            return f"モデルを {label} に切り替えました"
+        return (f"モデル設定を {label} に変更しました。"
+                f"llama-server の再起動は手動でお願いします（{detail}）")
+
+    def _restart_llama(self, kind):
+        """pidfile（無ければ /proc 走査）で自前の llama-server だけ止めて起動し直す。"""
+        model_path = os.path.join(MODEL_DIR, MODELS[kind]["file"])
+        serve = os.path.join(HERE, "serve.sh")
+        if not os.path.isfile(serve):
+            return False, "serve.sh が見つかりません"
+        for pid in self._llama_pids():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for _ in range(20):
+            if not self._llama_pids():
+                break
+            time.sleep(0.5)
+        try:
+            log = open(os.path.join(HERE, "server.log"), "ab")
+            proc = subprocess.Popen(
+                ["bash", serve, model_path], cwd=HERE, stdout=log,
+                stderr=subprocess.STDOUT, start_new_session=True)
+            with open(os.path.join(HERE, "llama.pid"), "w") as f:
+                f.write(str(proc.pid))
+        except OSError as e:
+            return False, str(e)
+        self._health_cache = (0.0, False)
+        for _ in range(60):  # モデル読み込み待ち（最大約2分）
+            if LlamaClient(self.llama_url).health():
+                self._health_cache = (time.time(), True)
+                return True, ""
+            if proc.poll() is not None:
+                return False, "llama-server が起動直後に終了しました"
+            time.sleep(2)
+        return False, "起動確認がタイムアウトしました"
+
+    def _llama_pids(self):
+        pids = []
+        pidfile = os.path.join(HERE, "llama.pid")
+        try:
+            with open(pidfile) as f:
+                pid = int(f.read().strip())
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if b"llama-server" in f.read():
+                    pids.append(pid)
+        except (OSError, ValueError):
+            pass
+        if pids:
+            return pids
+        # 旧インストール（pidfile無し）向け: 自分のモデルを使う llama-server のみ
+        try:
+            for name in os.listdir("/proc"):
+                if not name.isdigit() or int(name) == os.getpid():
+                    continue
+                try:
+                    with open(f"/proc/{name}/cmdline", "rb") as f:
+                        cmd = f.read()
+                except OSError:
+                    continue
+                if b"llama-server" in cmd and \
+                        os.path.abspath(MODEL_DIR).encode() in cmd:
+                    pids.append(int(name))
+        except OSError:
+            pass
+        return pids
 
     # ---- ログ監視（watcher.PATTERNS を再利用）
     def watcher_running(self):
@@ -356,6 +572,19 @@ class App:
                             self.events.appendleft({
                                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                 "trigger": name, "question": question})
+                            if not self.setting("deep_dive"):
+                                # 原因調査モードOFF: 検知だけ知らせて調べに行かない
+                                self.chat_add({
+                                    "id": secrets.token_hex(6), "role": "assistant",
+                                    "text": (f"検知: {name}\n{question}\n"
+                                             "（原因調査モードがOFFのため、"
+                                             "ここで止めています。設定でONにすると"
+                                             "原因まで調べます）"),
+                                    "status": "done", "steps": [],
+                                    "judgement": None, "report": None,
+                                    "job_id": None,
+                                    "time": datetime.now().strftime("%H:%M")})
+                                continue
                             msg = self.chat_add({
                                 "id": secrets.token_hex(6), "role": "assistant",
                                 "text": f"検知: {name}\n{question}", "status": "queued",
@@ -504,6 +733,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/chat/clear": self.api_chat_clear,
             "/api/watch": self.api_watch,
             "/api/settings": self.api_settings,
+            "/api/model": self.api_model,
             "/api/demo/inject": self.api_demo_inject,
         }
         fn = routes.get(u.path)
@@ -531,6 +761,14 @@ class Handler(BaseHTTPRequestHandler):
             "model_ok": APP.model_health() if cfg else None,
             "llama_url": APP.llama_url,
             "model_kind": (cfg or {}).get("model_kind", "q4"),
+            "check_interval_min": APP.setting("check_interval_min"),
+            "report_mode": APP.setting("report_mode"),
+            "deep_dive": bool(APP.setting("deep_dive")),
+            "daemon": bool(APP.setting("daemon")),
+            "next_check_in_sec": (max(0, int(APP.next_check_at - time.time()))
+                                  if APP.next_check_at else None),
+            "last_check_at": (datetime.fromtimestamp(APP.last_check_at)
+                              .strftime("%H:%M:%S") if APP.last_check_at else None),
             "uptime_sec": int(time.time() - APP.started_at),
             "active_jobs": APP.active_jobs() if cfg else [],
         })
@@ -543,11 +781,16 @@ class Handler(BaseHTTPRequestHandler):
             done = os.path.getsize(full) if os.path.exists(full) else 0
             partial = os.path.getsize(part) if os.path.exists(part) else 0
             got = done or partial
+            dl = APP.model_dl.get(kind, {})
             out[kind] = {"label": m["label"], "file": m["file"],
                          "bytes_total": m["bytes"], "bytes_got": got,
                          "percent": min(100, round(got * 100 / m["bytes"], 1)) if m["bytes"] else 0,
-                         "ready": bool(done), "downloading": bool(partial and not done)}
-        self.send_json({"models": out})
+                         "ready": bool(done),
+                         "downloading": dl.get("status") == "downloading"
+                         or bool(partial and not done),
+                         "dl_status": dl.get("status"), "dl_error": dl.get("error")}
+        self.send_json({"models": out,
+                        "current": (APP.config or {}).get("model_kind", "q4")})
 
     def api_setup(self, data):
         if APP.config:
@@ -577,6 +820,7 @@ class Handler(BaseHTTPRequestHandler):
             "password": hash_password(password) if password else None,
             "watch_logs": watch_logs,
             "model_kind": model_kind,
+            **SETTING_DEFAULTS,
             "demo": bool(data.get("demo")) or APP.demo_override,
             "llama_url": "http://127.0.0.1:8080",
             "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -684,6 +928,25 @@ class Handler(BaseHTTPRequestHandler):
                                  if str(p).strip()][:20]
         if "demo" in data:
             cfg["demo"] = bool(data["demo"])
+        if "check_interval_min" in data:
+            try:
+                interval = int(data["check_interval_min"])
+            except (TypeError, ValueError):
+                interval = -1
+            if interval not in CHECK_INTERVALS:
+                return self.send_json(
+                    {"error": "チェック間隔は 0/1/5/15/30/60 分から選んでください"}, 400)
+            cfg["check_interval_min"] = interval
+            APP.next_check_at = None  # 次回チェック時刻を組み直す
+        if "report_mode" in data:
+            if data["report_mode"] not in ("always", "anomaly"):
+                return self.send_json(
+                    {"error": "結果の送り方は always か anomaly で指定してください"}, 400)
+            cfg["report_mode"] = data["report_mode"]
+        if "deep_dive" in data:
+            cfg["deep_dive"] = bool(data["deep_dive"])
+        if "daemon" in data:
+            cfg["daemon"] = bool(data["daemon"])
         if data.get("new_password"):
             if len(data["new_password"]) < 6:
                 return self.send_json({"error": "パスワードは6文字以上"}, 400)
@@ -692,6 +955,23 @@ class Handler(BaseHTTPRequestHandler):
         save_config(cfg)
         self.send_json({"ok": True,
                         "message": "保存しました（公開範囲の変更は --reset で再セットアップ）"})
+
+    def api_model(self, data):
+        kind = data.get("model_kind") or ""
+        if kind not in MODELS:
+            return self.send_json({"error": "モデルは q4 か q8 を選んでください"}, 400)
+        # 切替（DL+再起動）は時間がかかるので裏でやる。進捗は model-status で見る
+        def run():
+            ok, msg = APP.switch_model(kind)
+            APP.model_dl.setdefault(kind, {})["message"] = msg
+            APP.model_dl[kind]["ok"] = ok
+        if os.path.isfile(os.path.join(MODEL_DIR, MODELS[kind]["file"])):
+            ok, msg = APP.switch_model(kind)  # DL済みなら即切替して結果を返す
+            return self.send_json({"ok": ok, "message": msg,
+                                   "model_kind": APP.config.get("model_kind")})
+        threading.Thread(target=run, daemon=True).start()
+        self.send_json({"ok": True, "downloading": True,
+                        "message": f"{MODELS[kind]['label']} をダウンロードしています"})
 
     def api_demo_inject(self, data):
         if not APP.demo:
@@ -1022,6 +1302,8 @@ async function tabStatus(){
    <tr><td>モデル</td><td>${S.model_ok?'<span class="j-正常">接続OK</span>':'<span class="j-障害">未接続</span> <span class="muted">./serve.sh で llama-server を起動してください</span>'}</td></tr>
    <tr><td>ログ監視</td><td>${S.watcher_running?'<span class="pulse-dot"></span><span class="j-正常">監視中</span> '+esc(S.watcher_logs.join(", ")):'停止中'}</td></tr>
    <tr><td>モード</td><td>${S.demo?"デモ（疑似ホスト）":"実ホスト"}</td></tr>
+   <tr><td>定期チェック</td><td>${S.check_interval_min?`${S.check_interval_min}分に1回（${S.report_mode==="always"?"毎回結果を送る":"異常時だけ送る"}）${S.next_check_in_sec!=null?` / 次回まで約${Math.ceil(S.next_check_in_sec/60)}分`:""}`:"しない"}</td></tr>
+   <tr><td>原因調査</td><td>${S.deep_dive?"異常時に原因まで調べる":"検知だけ知らせる"}</td></tr>
    <tr><td>直近の判定</td><td>${last?`${jbadge(last.judgement)} ${esc(last.question)}`:"まだ報告はありません"}</td></tr>
   </table>
   <div class="row" style="margin-top:14px">
@@ -1139,7 +1421,28 @@ async function tabReports(){
 
 /* ---------- 設定 ---------- */
 function tabSettings(){
+  const iv=S.check_interval_min??15;
   $("#tabbody").innerHTML=`<div class="card"><h2>設定</h2>
+  <h3>定期チェック</h3>
+  <label>何分に1回チェックするか</label>
+  <select id="interval">
+    ${[0,1,5,15,30,60].map(v=>`<option value="${v}" ${v===iv?"selected":""}>${v===0?"チェックしない":v+"分に1回"}</option>`).join("")}
+  </select>
+  <p class="muted">${S.last_check_at?`前回チェック: ${esc(S.last_check_at)}`:"まだ定期チェックは実行されていません"}${S.next_check_in_sec!=null?` / 次回まで約${Math.ceil(S.next_check_in_sec/60)}分`:""}</p>
+  <label>結果の送り方</label>
+  <select id="report-mode">
+    <option value="anomaly" ${S.report_mode!=="always"?"selected":""}>異常があった時だけ送る</option>
+    <option value="always" ${S.report_mode==="always"?"selected":""}>毎回結果を送る</option>
+  </select>
+  <label><input type="checkbox" id="deep" style="width:auto" ${S.deep_dive?"checked":""}>
+  異常があったら原因まで探しに行く（OFFだと検知だけ知らせます）</label>
+  <label><input type="checkbox" id="daemon" style="width:auto" ${S.daemon?"checked":""}>
+  ターミナルを閉じても常駐する（次回起動時から。start.sh がこの設定を見ます）</label>
+
+  <h3>モデル</h3>
+  <div id="model-box"><p class="muted">確認中…</p></div>
+
+  <h3>監視</h3>
   <label>監視するログファイル（1行に1つ）</label>
   <textarea id="logs" rows="4">${esc((S.watch_logs||[]).join("\n"))}</textarea>
   <label><input type="checkbox" id="demo" style="width:auto" ${S.demo?"checked":""}>
@@ -1152,9 +1455,38 @@ function tabSettings(){
   <p class="muted">現在: ${S.bind==="lan"?"LAN公開":"このデバイス内のみ"}。
   変更するにはサーバー側で <code>python3 webui.py --reset</code> を実行して再セットアップしてください
   （公開範囲を画面から勝手に広げられないようにするためです）。</p></div>`;
+  let modelTimer=null;
+  const renderModels=async()=>{
+    const box=$("#model-box"); if(!box){if(modelTimer)clearInterval(modelTimer);return;}
+    try{
+      const d=await api("/api/model-status");
+      box.innerHTML=Object.entries(d.models).map(([kind,m])=>`
+        <div class="radio ${kind===d.current?"sel":""}" data-model="${kind}">
+          <div style="flex:1"><b>${esc(m.label)}${kind===d.current?"（使用中）":""}</b>
+          <span>${m.ready?"ダウンロード済み":m.downloading?`ダウンロード中… ${m.percent}%`:"未ダウンロード（切り替えると取得します）"}${m.dl_error?" / エラー: "+esc(m.dl_error):""}</span>
+          ${m.downloading?`<div style="height:8px;background:#ffffff14;border-radius:4px;overflow:hidden;margin-top:6px"><div style="height:100%;width:${m.percent}%;background:var(--accent);transition:width .5s"></div></div>`:""}
+          </div>
+          ${kind===d.current?"":`<button data-switch="${kind}" ${m.downloading?"disabled":""}>${m.ready?"切り替える":"取得して切り替える"}</button>`}
+        </div>`).join("");
+      box.querySelectorAll("[data-switch]").forEach(b=>b.onclick=async(ev)=>{
+        ev.stopPropagation(); b.disabled=true; b.textContent="切り替え中…";
+        try{const r=await post("/api/model",{model_kind:b.dataset.switch});
+          $("#msg").textContent=r.message||""; renderModels();
+        }catch(e){$("#err").textContent=e.message; renderModels();}
+      });
+      const busy=Object.values(d.models).some(m=>m.downloading);
+      if(busy&&!modelTimer) modelTimer=setInterval(renderModels,2000);
+      if(!busy&&modelTimer){clearInterval(modelTimer);modelTimer=null;}
+    }catch(e){box.innerHTML='<p class="err">'+esc(e.message)+"</p>";}
+  };
+  renderModels();
   $("#save").onclick=async()=>{
     try{
       const r=await post("/api/settings",{demo:$("#demo").checked,
+        check_interval_min:+$("#interval").value,
+        report_mode:$("#report-mode").value,
+        deep_dive:$("#deep").checked,
+        daemon:$("#daemon").checked,
         watch_logs:$("#logs").value.split("\n").map(s=>s.trim()).filter(Boolean),
         new_password:$("#newpw").value});
       $("#msg").textContent=r.message; setTimeout(boot,1000);

@@ -1,18 +1,140 @@
 #!/bin/bash
 # Asra ログ調査システム 起動（モデルサーバー + Web UI）
-# 初回はセットアップ画面が出る。使い方: ./start.sh [--demo]
+# 使い方:
+#   ./start.sh              常駐起動（ターミナルを閉じても動き続ける。既定）
+#   ./start.sh --foreground フォアグラウンド起動（Ctrl-Cで止まる）
+#   ./start.sh --demo       デモモードで常駐起動
+#   ./start.sh stop         停止
+#   ./start.sh status       状態確認
+#   ./start.sh restart      再起動
+# 常駐するかどうかは設定画面の「ターミナルを閉じても常駐する」でも変えられる
+# （config.json の daemon。--foreground / --daemon 指定が優先）。
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
+WEBUI_PIDFILE="$HERE/webui.pid"
+LLAMA_PIDFILE="$HERE/llama.pid"
+
+pid_alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
+
+config_value() { # config_value <key> <default>
+  python3 - "$HERE/config.json" "$1" "$2" <<'PY' 2>/dev/null || echo "$2"
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        v = json.load(f).get(sys.argv[2], sys.argv[3])
+    print(str(v).lower() if isinstance(v, bool) else v)
+except Exception:
+    print(sys.argv[3])
+PY
+}
+
+stop_all() {
+  local stopped=0
+  for pf in "$WEBUI_PIDFILE" "$LLAMA_PIDFILE"; do
+    if pid_alive "$pf"; then
+      pid="$(cat "$pf")"
+      # 常駐時は setsid で独立したプロセスグループ。子（webui.py）ごと止める
+      kill -TERM -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+      stopped=1
+    fi
+    rm -f "$pf"
+  done
+  if [ "$stopped" = 1 ]; then echo "停止しました"; else echo "動いていません"; fi
+}
+
+case "${1:-}" in
+  stop) stop_all; exit 0;;
+  status)
+    if pid_alive "$WEBUI_PIDFILE"; then
+      echo "常駐中 (webui pid $(cat "$WEBUI_PIDFILE"), 管理画面 http://127.0.0.1:$(config_value port 8765)/)"
+    else
+      echo "停止中（./start.sh で起動）"
+    fi
+    pid_alive "$LLAMA_PIDFILE" && echo "llama-server 常駐中 (pid $(cat "$LLAMA_PIDFILE"))" || true
+    exit 0;;
+  restart) stop_all; sleep 1; shift || true;;
+esac
+
+# 常駐 or フォアグラウンド決定（引数 > config.json の daemon > 既定=常駐）
+DAEMON="$(config_value daemon true)"
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    --foreground) DAEMON=false;;
+    --daemon) DAEMON=true;;
+    *) ARGS+=("$a");;
+  esac
+done
+
+if [ "$DAEMON" = "true" ] && [ "${ASRA_DAEMON_CHILD:-}" != "1" ]; then
+  if pid_alive "$WEBUI_PIDFILE"; then
+    echo "既に常駐中です (pid $(cat "$WEBUI_PIDFILE"))。止める場合は ./start.sh stop"
+    exit 0
+  fi
+  echo "常駐起動します（ターミナルを閉じても動き続けます。停止: ./start.sh stop）"
+  ASRA_DAEMON_CHILD=1 nohup setsid bash "$HERE/start.sh" "${ARGS[@]}" \
+    >> "$HERE/watchdog.log" 2>&1 < /dev/null &
+  echo $! > "$WEBUI_PIDFILE"
+  PORT="$(config_value port 8765)"
+  for _ in $(seq 1 30); do
+    curl -s -m 2 "http://127.0.0.1:$PORT/api/state" >/dev/null 2>&1 && break
+    pid_alive "$WEBUI_PIDFILE" || break
+    sleep 1
+  done
+  if pid_alive "$WEBUI_PIDFILE"; then
+    echo "起動しました。管理画面: http://127.0.0.1:$PORT/ （ログ: watchdog.log）"
+  else
+    echo "起動に失敗しました。watchdog.log を確認してください" >&2
+    tail -20 "$HERE/watchdog.log" >&2 || true
+    exit 1
+  fi
+  exit 0
+fi
+
+# ---- フォアグラウンド本体（常駐時は上の子プロセスとして動く） ----
+echo $$ > "$WEBUI_PIDFILE"
+LLAMA_STARTED=0
+cleanup() {
+  rm -f "$WEBUI_PIDFILE"
+  if [ "$LLAMA_STARTED" = 1 ] && pid_alive "$LLAMA_PIDFILE"; then
+    kill "$(cat "$LLAMA_PIDFILE")" 2>/dev/null || true
+    rm -f "$LLAMA_PIDFILE"
+  fi
+}
+WEBUI_CHILD=""
+cleanup() {
+  [ -n "$WEBUI_CHILD" ] && kill "$WEBUI_CHILD" 2>/dev/null || true
+  rm -f "$WEBUI_PIDFILE"
+  if [ "$LLAMA_STARTED" = 1 ] && pid_alive "$LLAMA_PIDFILE"; then
+    kill "$(cat "$LLAMA_PIDFILE")" 2>/dev/null || true
+    rm -f "$LLAMA_PIDFILE"
+  fi
+}
+trap cleanup EXIT INT TERM
 
 if curl -s -m 2 http://127.0.0.1:8080/health 2>/dev/null | grep -q '"status":"ok"'; then
   echo "llama-server は起動済みです"
 else
+  # 設定で選ばれたモデル（Q4/Q8）で起動する
+  KIND="$(config_value model_kind q4)"
+  case "$KIND" in
+    q8) MODEL="$(ls "$HERE"/../model/*Q8_0.gguf 2>/dev/null | head -1 || true)";;
+    *)  MODEL="$(ls "$HERE"/../model/*Q4_K_M.gguf 2>/dev/null | head -1 || true)";;
+  esac
   echo "llama-server を起動します（モデル読み込みに少し時間がかかります）…"
-  nohup ./serve.sh > server.log 2>&1 &
+  if [ -n "${MODEL:-}" ]; then
+    nohup ./serve.sh "$MODEL" > server.log 2>&1 &
+  else
+    nohup ./serve.sh > server.log 2>&1 &
+  fi
+  echo $! > "$LLAMA_PIDFILE"
+  LLAMA_STARTED=1
   for _ in $(seq 1 60); do
     curl -s -m 2 http://127.0.0.1:8080/health 2>/dev/null | grep -q '"status":"ok"' && break
     sleep 2
   done
 fi
-exec python3 webui.py "$@"
+python3 webui.py "${ARGS[@]}" &
+WEBUI_CHILD=$!
+wait "$WEBUI_CHILD"

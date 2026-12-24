@@ -1,17 +1,21 @@
 #!/bin/bash
 # Asra Watchdog インストーラ
 # 使い方: curl -fsSL https://raw.githubusercontent.com/ASRO-JP/Asra-Watchdog/main/install.sh | bash
-# オプション: --dir <path>  --model q4|q8  --systemd  --no-start  --no-setup  --dry-run
+# オプション: --dir <path>  --model q4|q8  --daemon/--foreground  --systemd/--systemd-user
+#             --no-start  --no-setup  --dry-run
 set -euo pipefail
 
 REPO_TARBALL="https://github.com/ASRO-JP/Asra-Watchdog/archive/refs/heads/main.tar.gz"
 HF_BASE="https://huggingface.co/ASRO-JP/Asra-Watchdog/resolve/main"
 INSTALL_DIR="${ASRA_WATCHDOG_DIR:-$HOME/asra-watchdog}"
-SYSTEMD=0; START=1; DRY=0; SETUP=1; MODEL_KIND="${ASRA_WATCHDOG_MODEL:-}"
+SYSTEMD=0; SYSTEMD_USER=0; START=1; DRY=0; SETUP=1; DAEMON_ARG=""; MODEL_KIND="${ASRA_WATCHDOG_MODEL:-}"
 while [ $# -gt 0 ]; do case "$1" in
   --dir) INSTALL_DIR="$2"; shift 2;;
   --model) MODEL_KIND="$2"; shift 2;;
   --systemd) SYSTEMD=1; shift;;
+  --systemd-user) SYSTEMD_USER=1; shift;;
+  --daemon) DAEMON_ARG="--daemon"; shift;;
+  --foreground) DAEMON_ARG="--foreground"; shift;;
   --no-start) START=0; shift;;
   --no-setup) SETUP=0; shift;;
   --dry-run) DRY=1; shift;;
@@ -154,6 +158,31 @@ if [ "$DRY" = 0 ] && command -v sha256sum >/dev/null; then
   echo "$MODEL_SHA256  $MODEL" | sha256sum -c - || { echo "sha256不一致。モデルを削除して再実行してください" >&2; exit 1; }
 fi
 
+# 4a. systemd user登録（任意。sudo不要、ログイン中/ linger有効時に常駐）
+if [ "$SYSTEMD_USER" = 1 ]; then
+  UNIT_DIR="$HOME/.config/systemd/user"
+  UNIT="[Unit]
+Description=Asra Watchdog
+After=network.target
+[Service]
+WorkingDirectory=$INSTALL_DIR/system
+ExecStart=/bin/bash $INSTALL_DIR/system/start.sh --foreground
+Restart=on-failure
+[Install]
+WantedBy=default.target"
+  if [ "$DRY" = 1 ]; then echo "[dry-run] $UNIT を $UNIT_DIR/asra-watchdog.service へ登録し systemctl --user enable --now";
+  else
+    mkdir -p "$UNIT_DIR"
+    printf '%s\n' "$UNIT" > "$UNIT_DIR/asra-watchdog.service"
+    systemctl --user daemon-reload
+    systemctl --user enable --now asra-watchdog
+    echo "systemd userサービスで常駐開始しました。"
+    echo "ログアウト後も動かすには: loginctl enable-linger $USER"
+  fi
+  echo "完了。管理画面: http://127.0.0.1:8765/"
+  exit 0
+fi
+
 # 4. systemd登録（任意。ここだけsudoを使う）
 if [ "$SYSTEMD" = 1 ]; then
   echo "systemd ユニットを登録します（sudo を使います）"
@@ -183,8 +212,11 @@ if [ "$SETUP" = 1 ] && [ ! -f "$INSTALL_DIR/system/config.json" ]; then
   else echo "端末が無いためCLIセットアップを省略します（初回起動時のWeb画面で設定できます）"; fi
 fi
 if [ "$START" = 1 ]; then
-  echo "起動します。管理画面: http://127.0.0.1:8765/"
-  run bash "$INSTALL_DIR/system/start.sh"
+  # 既定は常駐起動（ターミナルを閉じても動く）。設定画面/CLIセットアップの
+  # daemon 設定を start.sh が読む。--foreground 指定時はそちらが優先。
+  echo "起動します（既定は常駐。停止: bash $INSTALL_DIR/system/start.sh stop）"
+  echo "管理画面: http://127.0.0.1:8765/"
+  run bash "$INSTALL_DIR/system/start.sh" $DAEMON_ARG
 else
-  echo "起動: bash $INSTALL_DIR/system/start.sh"
+  echo "起動: bash $INSTALL_DIR/system/start.sh（常駐）/ --foreground（その場で）"
 fi
