@@ -165,6 +165,11 @@ def main():
             page = resp.read().decode("utf-8")
         assert "data-cancel" in page and "■ 停止" in page
         assert "/api/job/cancel" in page
+        # スマホでスクロールできること: チャット/他タブ/セットアップの各領域
+        assert "#chatlog{flex:1 1 auto;overflow-y:auto" in page
+        assert "-webkit-overflow-scrolling:touch;touch-action:pan-y" in page
+        assert "#tabbody.scrollable{overflow-y:auto" in page
+        assert 'classList.toggle("scrollable",tab!=="chat")' in page
         code, d, _ = req("/api/job/cancel", {"job_id": "no-such-job"},
                          cookie=cookie, csrf=csrf)
         assert code == 200 and d["ok"] is False, (code, d)

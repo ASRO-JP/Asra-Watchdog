@@ -1211,7 +1211,7 @@ def main():
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>ログ調査</title>
 <style>
 :root{color-scheme:light;--bg:#ffffff;--panel:#f7f7f8;--panel2:#f0f0f1;--line:#e5e5e5;
@@ -1221,13 +1221,16 @@ PAGE = r"""<!DOCTYPE html>
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--text);font-size:16px;line-height:1.7;
 font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP","Segoe UI",sans-serif;
-height:100dvh;overflow:hidden;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+height:100vh;height:100dvh;overflow:hidden;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
 code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86em}
 header{position:sticky;top:0;z-index:20;height:52px;padding:0 16px;border-bottom:1px solid var(--line);flex:none;
 display:flex;gap:10px;align-items:center;background:rgba(255,255,255,.92);
 backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
 header .title{font-weight:600;font-size:15px;color:var(--text)}
-main{flex:1;width:100%;max-width:820px;margin:0 auto;padding:8px 16px 24px;display:flex;flex-direction:column;min-height:0}
+main{flex:1;width:100%;max-width:820px;margin:0 auto;padding:8px 16px 24px;display:flex;flex-direction:column;min-height:0;
+overflow-y:auto;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior:contain}
+main>*{flex:none}
+main>#tabbody{flex:1 1 auto;min-height:0}
 .card{background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.04);border:1px solid var(--line);border-radius:var(--radius);
 padding:22px;margin-bottom:14px;animation:fade .25s ease both}
 h2{font-size:17px;font-weight:600;margin:0 0 14px}
@@ -1270,13 +1273,17 @@ th{color:var(--muted);font-size:12.5px;font-weight:500}
 tr.clickable{cursor:pointer}tr.clickable:hover{background:#f7f7f8}
 pre{white-space:pre-wrap;word-break:break-word;background:#f7f7f8;border:1px solid var(--line);
 border-radius:12px;padding:13px 15px;max-height:480px;overflow:auto;line-height:1.65;font-size:13px}
-.tabs{display:flex;gap:2px;margin:0;padding:8px 0;border-bottom:1px solid var(--line);flex:none;overflow-x:auto;scrollbar-width:none;justify-content:center}
+.tabs{display:flex;gap:2px;margin:0;padding:8px 0;border-bottom:1px solid var(--line);flex:none;overflow-x:auto;scrollbar-width:none;justify-content:center;
+-webkit-overflow-scrolling:touch;touch-action:pan-x pan-y}
 .tabs::-webkit-scrollbar{display:none}
 .tabs button{flex:0 0 auto;background:transparent;color:var(--muted);border:0;padding:7px 14px;
 font-size:14px;font-weight:500;border-radius:999px}
 .tabs button:hover{color:var(--text);background:#f0f0f1;opacity:1}
 .tabs button.sel{background:var(--panel2);color:var(--text)}
-#tabbody{animation:fade .25s ease both;display:flex;flex-direction:column;flex:1;min-height:0}
+#tabbody{animation:fade .25s ease both;display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
+#tabbody.scrollable{overflow-y:auto;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior:contain}
+#tabbody>*{flex:none}
+#tabbody>.chatwrap{flex:1 1 auto;min-height:0}
 a{color:#175cd3}
 .muted{color:var(--muted);font-size:13px}
 .pulse-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);
@@ -1288,7 +1295,8 @@ margin-right:7px;animation:pulse 2s infinite;vertical-align:1px}
 .chathead{display:flex;align-items:center;justify-content:flex-end;padding:8px 2px;border-bottom:1px solid var(--line);flex:none}
 .chathead button{padding:5px 12px;font-size:12.5px;font-weight:500;color:var(--muted)}
 button.stop-btn{padding:5px 14px;font-size:13px;font-weight:600;color:var(--text)}
-#chatlog{flex:1;overflow-y:auto;padding:18px 2px 12px;min-height:0;overscroll-behavior:contain;scrollbar-gutter:stable}
+#chatlog{flex:1 1 auto;overflow-y:auto;padding:18px 2px 12px;min-height:0;overscroll-behavior:contain;
+-webkit-overflow-scrolling:touch;touch-action:pan-y}
 .msg{display:flex;margin:0;padding:20px 2px;border-bottom:1px solid var(--line)}
 .msg.user{justify-content:flex-end}
 .msg .col{display:flex;flex-direction:column;min-width:0}
@@ -1461,6 +1469,8 @@ function viewDashboard(){
     b.classList.toggle("sel",b.dataset.t===tab);
     b.onclick=()=>{tab=b.dataset.t;viewDashboard();};});
   const lo=$("#logout"); if(lo) lo.onclick=async()=>{await post("/api/logout");boot();};
+  // チャットは #chatlog 自体がスクロール（入力欄固定）、他タブは #tabbody がスクロール
+  $("#tabbody").classList.toggle("scrollable",tab!=="chat");
   ({status:tabStatus,chat:tabChat,reports:tabReports,settings:tabSettings})[tab]();
 }
 
