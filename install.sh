@@ -1,28 +1,29 @@
 #!/bin/bash
 # Asra Watchdog インストーラ
 # 使い方: curl -fsSL https://raw.githubusercontent.com/ASRO-JP/Asra-Watchdog/main/install.sh | bash
-# オプション: --dir <path>  --model q4|q8  --systemd  --no-start  --dry-run
+# オプション: --dir <path>  --model q4|q8  --systemd  --no-start  --no-setup  --dry-run
 set -euo pipefail
 
 REPO_TARBALL="https://github.com/ASRO-JP/Asra-Watchdog/archive/refs/heads/main.tar.gz"
 HF_BASE="https://huggingface.co/ASRO-JP/Asra-Watchdog/resolve/main"
 INSTALL_DIR="${ASRA_WATCHDOG_DIR:-$HOME/asra-watchdog}"
-SYSTEMD=0; START=1; DRY=0; MODEL_KIND="${ASRA_WATCHDOG_MODEL:-}"
+SYSTEMD=0; START=1; DRY=0; SETUP=1; MODEL_KIND="${ASRA_WATCHDOG_MODEL:-}"
 while [ $# -gt 0 ]; do case "$1" in
   --dir) INSTALL_DIR="$2"; shift 2;;
   --model) MODEL_KIND="$2"; shift 2;;
   --systemd) SYSTEMD=1; shift;;
   --no-start) START=0; shift;;
+  --no-setup) SETUP=0; shift;;
   --dry-run) DRY=1; shift;;
   *) echo "不明なオプション: $1" >&2; exit 1;;
 esac; done
 # モデル選択: 対話実行時は初期設定で選ぶ。非対話（curl|bash等）はQ4既定。
 if [ -z "$MODEL_KIND" ]; then
-  if [ -t 0 ]; then
+  if { exec 3</dev/tty; } 2>/dev/null; then
     echo "使うモデルを選んでください:"
     echo "  1) Q4_K_M（2.32 GiB・推奨、軽い）"
     echo "  2) Q8_0  （3.98 GiB・品質重視、重い）"
-    printf "番号 [1]: "; read -r ans || ans=1
+    printf "番号 [1]: "; read -r ans <&3 || ans=1; exec 3<&-
     case "$ans" in 2|q8|Q8) MODEL_KIND=q8;; *) MODEL_KIND=q4;; esac
   else
     MODEL_KIND=q4
@@ -51,6 +52,8 @@ if [ ! -f "$INSTALL_DIR/system/webui.py" ]; then
   if [ "$DRY" = 1 ]; then echo "[dry-run] curl -fsSL $REPO_TARBALL | tar xz -C $INSTALL_DIR --strip-components=1";
   else curl -fsSL "$REPO_TARBALL" | tar xz -C "$INSTALL_DIR" --strip-components=1; fi
 fi
+# tar展開で実行権限が落ちる場合があるため必ず付ける（start.sh/serve.sh）
+run chmod +x "$INSTALL_DIR"/system/*.sh
 
 # 2. llama-server（既存があれば使う。なければビルド。ビルドツールが無ければ案内して終了）
 if [ ! -x "$INSTALL_DIR/system/build/bin/llama-server" ] && ! command -v llama-server >/dev/null; then
@@ -87,7 +90,7 @@ After=network.target
 [Service]
 User=$USER
 WorkingDirectory=$INSTALL_DIR/system
-ExecStart=$INSTALL_DIR/system/start.sh
+ExecStart=/bin/bash $INSTALL_DIR/system/start.sh
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target"
@@ -99,9 +102,16 @@ WantedBy=multi-user.target"
 fi
 
 echo "インストール完了: $INSTALL_DIR"
+# CLIセットアップ（公開範囲/パスワード/監視ログ）。済んでいれば何もしない。
+# 端末が無い環境ではWeb UIのセットアップ画面に任せる。
+if [ "$SETUP" = 1 ] && [ ! -f "$INSTALL_DIR/system/config.json" ]; then
+  if [ "$DRY" = 1 ]; then echo "[dry-run] python3 $INSTALL_DIR/system/setup_cli.py --model $MODEL_KIND < /dev/tty";
+  elif { exec 3</dev/tty; } 2>/dev/null; then exec 3<&-; python3 "$INSTALL_DIR/system/setup_cli.py" --model "$MODEL_KIND" < /dev/tty;
+  else echo "端末が無いためCLIセットアップを省略します（初回起動時のWeb画面で設定できます）"; fi
+fi
 if [ "$START" = 1 ]; then
-  echo "起動します。セットアップ画面: http://127.0.0.1:8765/ （初回はこのデバイス内のみ）"
-  run "$INSTALL_DIR/system/start.sh"
+  echo "起動します。管理画面: http://127.0.0.1:8765/"
+  run bash "$INSTALL_DIR/system/start.sh"
 else
-  echo "起動: $INSTALL_DIR/system/start.sh"
+  echo "起動: bash $INSTALL_DIR/system/start.sh"
 fi

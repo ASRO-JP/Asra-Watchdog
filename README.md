@@ -16,8 +16,10 @@ curl -fsSL https://raw.githubusercontent.com/ASRO-JP/Asra-Watchdog/main/install.
 依存確認 → システム配置（`~/asra-watchdog`、sudo不要）→ llama.cppビルド
 （既存の `llama-server` があればそれを使う）→ モデルGGUFを
 [Hugging Face](https://huggingface.co/ASRO-JP/Asra-Watchdog) からダウンロード
-（sha256検証付き）→ 起動まで進みます。初回はセットアップ画面
-（http://127.0.0.1:8765/）が出るので、公開範囲（デバイス内のみ / LAN）を選んでください。
+（sha256検証付き）→ CLIセットアップ → 起動まで進みます。セットアップは
+ターミナルで対話形式です（公開範囲：デバイス内のみ / LAN、LANなら
+管理パスワード、ポート、監視ログ）。終わると管理画面
+（http://127.0.0.1:8765/）が開けるようになります。
 
 - モデルは初期設定で選べます: **Q4_K_M**（2.32 GiB・推奨、軽い）/
   **Q8_0**（3.98 GiB・品質重視）。対話実行時はインストーラが聞き、
