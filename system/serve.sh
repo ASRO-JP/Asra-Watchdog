@@ -1,0 +1,17 @@
+#!/bin/bash
+# llama-server 起動（GGUFモデルをCPUで常駐）
+# 使い方: ./serve.sh [モデルパス] [ポート]
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+MODEL="${1:-$(ls "$HERE"/../model/*Q4_K_M.gguf "$HERE"/../model/*.gguf 2>/dev/null | head -1)}"
+PORT="${2:-8080}"
+LLAMA_SERVER="$(ls "$HERE"/build/bin/llama-server 2>/dev/null || command -v llama-server || ls "$HERE"/../model/work/llama.cpp/build/bin/llama-server 2>/dev/null || true)"
+if [ -z "${MODEL:-}" ] || [ ! -f "$MODEL" ]; then
+  echo "GGUFモデルが見つかりません: ../model/*.gguf を確認してください" >&2; exit 1
+fi
+if [ -z "${LLAMA_SERVER:-}" ]; then
+  echo "llama-server が見つかりません（llama.cpp をビルドしてください）" >&2; exit 1
+fi
+echo "model=$MODEL port=$PORT server=$LLAMA_SERVER"
+exec "$LLAMA_SERVER" -m "$MODEL" --host 127.0.0.1 --port "$PORT" \
+  -c 4096 -t "$(nproc)" --jinja

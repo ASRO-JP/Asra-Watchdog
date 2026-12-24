@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""webui.py のスモークテスト（モデル不要部分）。使い方: python3 test_webui.py"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PORT = 18765
+BASE = f"http://127.0.0.1:{PORT}"
+
+
+def req(path, data=None, cookie=None, csrf=None, ui=True):
+    headers = {"Content-Type": "application/json"}
+    if ui:
+        headers["X-Asra-UI"] = "1"
+    if cookie:
+        headers["Cookie"] = cookie
+    if csrf:
+        headers["X-CSRF-Token"] = csrf
+    body = json.dumps(data).encode() if data is not None else None
+    r = urllib.request.Request(BASE + path, data=body, headers=headers,
+                               method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status, json.load(resp), resp.headers.get("Set-Cookie")
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e), e.headers.get("Set-Cookie")
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="asra-webui-test-")
+    env = dict(os.environ, ASRA_CONFIG=os.path.join(tmp, "config.json"))
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(HERE, "webui.py"), "--demo", "--port", str(PORT)],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        for _ in range(50):
+            try:
+                code, state, _ = req("/api/state")
+                break
+            except Exception:
+                time.sleep(0.2)
+        assert state["setup_done"] is False, state
+        print("ok: 初回はセットアップ未完了状態")
+
+        # LAN公開はパスワード必須
+        code, d, _ = req("/api/setup", {"bind": "lan", "port": PORT, "password": ""})
+        assert code == 400, (code, d)
+        print("ok: LAN公開はパスワード無しで拒否")
+
+        # セットアップ（LAN + パスワード、ポートは同じにして再bind確認）
+        code, d, cookie = req("/api/setup", {
+            "bind": "lan", "port": PORT, "password": "testpass1",
+            "demo": True, "watch_logs": []})
+        assert code == 200 and d["ok"], (code, d)
+        assert cookie and "HttpOnly" in cookie
+        cookie = cookie.split(";")[0]
+        time.sleep(1.5)  # 再bind待ち
+        print("ok: セットアップ完了 + セッション発行")
+
+        # 二重セットアップ拒否
+        code, d, _ = req("/api/setup", {"bind": "local", "port": PORT})
+        assert code == 409, (code, d)
+        print("ok: 二重セットアップ拒否")
+
+        # 未認証は弾く
+        code, d, _ = req("/api/reports")
+        assert code == 401, (code, d)
+        # 誤パスワード
+        code, d, _ = req("/api/login", {"password": "wrong"})
+        assert code == 401, (code, d)
+        # 正パスワード
+        code, d, cookie2 = req("/api/login", {"password": "testpass1"})
+        assert code == 200, (code, d)
+        cookie = cookie2.split(";")[0]
+        code, state, _ = req("/api/state", cookie=cookie)
+        assert state["authed"] and state["bind"] == "lan" and state["demo"], state
+        csrf = state["csrf"]
+        print("ok: 認証（未認証401 / 誤PW401 / 正PWで入れる）")
+
+        # CSRF無しPOST拒否
+        code, d, _ = req("/api/watch", {"action": "stop"}, cookie=cookie)
+        assert code == 403, (code, d)
+        print("ok: CSRFトークン無しPOST拒否")
+
+        # 報告一覧・パストラバーサル拒否
+        code, d, _ = req("/api/reports", cookie=cookie)
+        assert code == 200 and "reports" in d, (code, d)
+        code, d, _ = req("/api/report?name=../../config.json", cookie=cookie)
+        assert code == 404, (code, d)
+        print("ok: 報告一覧 / パストラバーサル拒否")
+
+        # 設定保存
+        code, d, _ = req("/api/settings", {"watch_logs": ["/var/log/nginx/access.log"]},
+                         cookie=cookie, csrf=csrf)
+        assert code == 200, (code, d)
+        # パスワードが平文で保存されていない
+        with open(env["ASRA_CONFIG"], encoding="utf-8") as f:
+            assert "testpass1" not in f.read()
+        print("ok: 設定保存 / パスワードはハッシュ保存")
+
+        # デモ注入（モデル未起動でも検知イベントは積まれる）
+        code, d, _ = req("/api/demo/inject", {}, cookie=cookie, csrf=csrf)
+        assert code == 200, (code, d)
+        time.sleep(3)
+        code, d, _ = req("/api/reports", cookie=cookie)
+        assert any(e["trigger"] == "http_5xx" for e in d["events"]), d["events"]
+        print("ok: デモ注入 → http_5xx 検知イベント")
+
+        print("\nALL PASS")
+    finally:
+        proc.terminate()
+        try:
+            print(proc.stdout.read()[-2000:])
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
