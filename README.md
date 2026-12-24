@@ -35,7 +35,10 @@ curl -fsSL https://raw.githubusercontent.com/ASRO-JP/Asra-Watchdog/main/install.
 - 停止・状態確認: `bash ~/asra-watchdog/system/start.sh stop` / `status` / `restart`
 - 管理画面の設定タブで変更できます: 何分に1回チェックするか（0/1/5/15/30/60分）、
   結果を毎回送るか異常時だけか、異常時に原因まで探しに行くか（ON/OFF）、
-  常駐するか、使うモデル（Q4/Q8。未ダウンロードなら進捗バー付きで取得して切り替え）
+  常駐するか、使うモデル（Q4/Q8。未ダウンロードなら進捗バー付きで取得して切り替え）、
+  同じサービスを再び検知するまでの間隔（既定6時間）
+- 既知の壊れたサービスは、検知メッセージの「無視する」ボタンで今後検知しないように
+  できます（設定タブで解除可）。user service（systemd --user）も調査対象です
 - スクリプトを先に読みたい場合は `curl -fsSL .../install.sh | less` で確認できます
 
 手動で入れる場合は、モデルGGUFを `model/` に置き、`cd system && ./start.sh`
