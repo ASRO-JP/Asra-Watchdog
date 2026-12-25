@@ -186,10 +186,14 @@ if [ "$SYSTEMD_USER" = 1 ]; then
   UNIT="[Unit]
 Description=Asra Watchdog
 After=network.target
+# 再起動ループ対策: 短時間に繰り返し落ちたら止める（無限再起動しない）
+StartLimitIntervalSec=1800
+StartLimitBurst=5
 [Service]
 WorkingDirectory=$INSTALL_DIR/system
 ExecStart=/bin/bash $INSTALL_DIR/system/start.sh --foreground
 Restart=on-failure
+RestartSec=30
 MemoryMax=$UNIT_MEM_MAX
 MemorySwapMax=0
 OOMScoreAdjust=500
@@ -215,11 +219,15 @@ if [ "$SYSTEMD" = 1 ]; then
   UNIT="[Unit]
 Description=Asra Watchdog
 After=network.target
+# 再起動ループ対策: 短時間に繰り返し落ちたら止める（無限再起動しない）
+StartLimitIntervalSec=1800
+StartLimitBurst=5
 [Service]
 User=$USER
 WorkingDirectory=$INSTALL_DIR/system
 ExecStart=/bin/bash $INSTALL_DIR/system/start.sh --foreground
 Restart=on-failure
+RestartSec=30
 MemoryMax=$UNIT_MEM_MAX
 MemorySwapMax=0
 OOMScoreAdjust=500

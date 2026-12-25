@@ -1,0 +1,10 @@
+*.gguf
+config.json
+reports/
+__pycache__/
+build/
+*.log
+chat_history.json
+*.pid
+watch_state.json
+soak*.csv
