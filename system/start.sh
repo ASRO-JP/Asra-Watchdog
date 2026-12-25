@@ -116,7 +116,9 @@ cleanup() {
   fi
 }
 WEBUI_CHILD=""
+STOPPING=0
 cleanup() {
+  STOPPING=1
   [ -n "$WEBUI_CHILD" ] && kill "$WEBUI_CHILD" 2>/dev/null || true
   rm -f "$WEBUI_PIDFILE"
   if [ "$LLAMA_STARTED" = 1 ] && pid_alive "$LLAMA_PIDFILE"; then
@@ -148,6 +150,27 @@ else
     sleep 2
   done
 fi
-python3 webui.py "${ARGS[@]}" &
-WEBUI_CHILD=$!
-wait "$WEBUI_CHILD"
+# Web UI が異常終了したら間隔を空けて再起動する（最大5回）。
+# 無限再起動でホストに負荷をかけ続けないよう、回数と間隔に上限を置く。
+# systemd 経由の場合はユニット側の StartLimit も併せて効く。
+RESTART_DELAYS=(5 15 30 60 120)
+attempt=0
+while true; do
+  python3 webui.py "${ARGS[@]}" &
+  WEBUI_CHILD=$!
+  rc=0
+  wait "$WEBUI_CHILD" || rc=$?
+  WEBUI_CHILD=""
+  if [ "$STOPPING" = 1 ] || [ "$rc" = 0 ]; then
+    exit "$rc"
+  fi
+  if [ "$attempt" -ge "${#RESTART_DELAYS[@]}" ]; then
+    echo "Web UI が繰り返し異常終了したため、再起動を止めます（watchdog.log を確認してください）" >&2
+    exit "$rc"
+  fi
+  delay="${RESTART_DELAYS[$attempt]}"
+  attempt=$((attempt + 1))
+  echo "Web UI が異常終了しました（rc=$rc）。${delay}秒後に再起動します（${attempt}/${#RESTART_DELAYS[@]}回目）" >&2
+  sleep "$delay"
+  [ "$STOPPING" = 1 ] && exit 0
+done

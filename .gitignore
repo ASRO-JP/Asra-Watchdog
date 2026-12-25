@@ -7,3 +7,4 @@ build/
 chat_history.json
 *.pid
 watch_state.json
+soak*.csv

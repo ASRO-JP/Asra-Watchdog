@@ -196,6 +196,20 @@ def main():
         assert "/api/detection/ignore" in page
         assert "data-unignore" in page and "解除する" in page
         assert 'id="cooldown"' in page and "6時間（おすすめ）" in page
+        # リソース表示（CPU/メモリ/キュー/再起動状態）と5秒更新
+        assert "resourcesHtml" in page and "リソース（安定性確認）" in page
+        assert "調査キュー" in page and "モデル再起動" in page
+        assert "statusPoll" in page
+        # 認証済み state にリソースが入り、未認証には出ない
+        code, state, _ = req("/api/state", cookie=cookie)
+        assert state["resources"], state
+        for key in ("host_cpu_percent", "mem_available_mb", "swap_used_mb",
+                    "llama", "webui", "jobs", "llama_restart"):
+            assert key in state["resources"], state["resources"]
+        assert state["resources"]["jobs"]["queue_max"] == 3, state
+        code, state, _ = req("/api/state")
+        assert state["resources"] is None, state
+        print("ok: リソース表示（認証後のみ/CPU・メモリ/キュー）")
         code, d, _ = req("/api/job/cancel", {"job_id": "no-such-job"},
                          cookie=cookie, csrf=csrf)
         assert code == 200 and d["ok"] is False, (code, d)
