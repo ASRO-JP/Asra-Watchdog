@@ -81,7 +81,27 @@ REPORT_NAME_RE = re.compile(r"^\d{8}-\d{6}-[A-Za-z0-9_-]+\.json$")
 CHAT_PATH = os.environ.get("ASRA_CHAT", os.path.join(os.path.dirname(CONFIG_PATH), "chat_history.json"))
 CHAT_MAX = 200
 JOBS_MAX = 50          # 終了済みジョブのメモリ内保持上限（件）
-ACTIVE_JOBS_MAX = 4    # queued+running の上限。超えた自動調査は積まない
+# 調査処理数の上限（見張る側が監視対象のCPU/メモリを食い潰さないため）。
+# 推論は単一ワーカーで直列実行し、待ち行列にも上限を置く。
+# 手動質問を自動調査で塞がないよう、自動調査（検知）の同時保持は
+# 全体上限より少なくする。定期チェックは他に何も無い時だけ走る。
+JOB_RUNNING_MAX = 1
+JOB_QUEUE_MAX = 3
+ACTIVE_JOBS_MAX = JOB_RUNNING_MAX + JOB_QUEUE_MAX  # queued+running の上限
+AUTO_JOBS_MAX = 2      # 検知による自動調査の queued+running 上限
+# 検知が集中した時の間引き: 直近10分に開始した自動調査が上限に達したら
+# 新しい自動調査は始めない（間引いた検知は件数と対象をまとめて通知する。
+# 黙って捨てない。クールダウンも消費しないので、落ち着けば再検知できる）
+DETECTION_BURST_WINDOW_SEC = 600
+DETECTION_BURST_MAX = 3
+SUPPRESSED_SUMMARY_DELAY_SEC = 60  # 間引き通知をまとめるまでの待ち
+JOB_TIMEOUT_SEC = 900  # 調査1件の時間上限。超えたら打ち切ってキューを解放
+# モデル再起動ループ対策: 失敗するたびに間隔を空け（指数バックオフ）、
+# 短時間に繰り返し失敗したら一定時間あきらめて通知する（無限再起動しない）
+LLAMA_RESTART_BACKOFF_SEC = (30, 60, 120, 300, 600)
+LLAMA_RESTART_MAX_FAILURES = 5     # 連続失敗がこれに達したらブレーカー開放
+LLAMA_BREAKER_OPEN_SEC = 1800      # ブレーカー開放中は自動再起動しない
+LLAMA_UNHEALTHY_GRACE_SEC = 60     # 起動直後/読み込み中とみなす猶予
 # 自己防衛: llama-server の RSS がこれを超えたら（調査中でなければ）再起動して
 # メモリを解放する。serve.sh の MemoryMax（Q4=4G/Q8=6G）より少し手前。
 LLAMA_RSS_LIMIT_MB = {"q4": 3584, "q8": 5632}
@@ -246,11 +266,17 @@ class App:
         self.demo_override = demo_override
         self.sessions = {}          # token -> csrf
         self.jobs = {}              # id -> job dict
-        self.jobs_lock = threading.Lock()
+        self.jobs_lock = threading.RLock()
         self.job_cancel = {}        # id -> threading.Event（停止ボタン用）
         self.job_clients = {}       # id -> LlamaClient（生成中の接続を止める）
         self.events = deque(maxlen=100)   # 検知履歴（メモリ内）
-        self.model_lock = threading.Lock()  # 調査は直列化（CPU推論のため）
+        # 調査は単一ワーカーで直列実行（CPU推論のため）。
+        # 優先度: 手動 > 検知 > 定期チェック。同順位は古い順。
+        self._job_queue = []                # 実行待ち job のリスト
+        self._job_cond = threading.Condition(self.jobs_lock)
+        self._auto_job_starts = deque()     # 自動調査の開始時刻（間引き用）
+        self._suppressed = []               # 間引いた検知 [{signature,label,trigger,reason,at}]
+        self._suppressed_total = 0          # 起動以来の間引き総数（表示用）
         self.watcher_thread = None
         self.watcher_stop = threading.Event()
         self.watcher_logs = []
@@ -267,6 +293,16 @@ class App:
         self.next_check_at = None
         self._scheduler_stop = threading.Event()
         self._last_llama_restart = 0.0
+        # モデル再起動の状態（バックオフ/サーキットブレーカー）
+        self._llama_restart_lock = threading.Lock()
+        self._llama_restarting = False
+        self._llama_failures = 0            # 連続再起動失敗回数
+        self._llama_next_retry_at = 0.0     # 次に自動再起動してよい時刻
+        self._llama_breaker_until = 0.0     # これまでは自動再起動しない
+        self._llama_last_error = None
+        self._llama_unhealthy_since = None  # health が落ち続けている開始時刻
+        self._resource_cache = {}           # CPU% の差分計算用
+        threading.Thread(target=self._job_worker_loop, daemon=True).start()
         threading.Thread(target=self._scheduler_loop, daemon=True).start()
 
     def setting(self, name):
@@ -469,26 +505,145 @@ class App:
             self.job_cancel.pop(j["id"], None)
             self.job_clients.pop(j["id"], None)
 
+    @staticmethod
+    def _job_priority(trigger):
+        return {"manual": 0, "periodic": 2}.get(trigger, 1)
+
+    def _active_counts_locked(self):
+        running = queued = auto = 0
+        for j in self.jobs.values():
+            if j["status"] == "running":
+                running += 1
+            elif j["status"] == "queued":
+                queued += 1
+            else:
+                continue
+            if j["trigger"] not in ("manual", "periodic"):
+                auto += 1
+        return running, queued, auto
+
+    def job_admission(self, trigger, now=None):
+        """今この調査を受け付けてよいか。(可否, 理由) を返す。
+
+        上限に達していたら受け付けない。呼び出し側は理由をユーザー/
+        検知履歴に残すこと（黙って捨てない）。
+        """
+        now = time.time() if now is None else now
+        with self.jobs_lock:
+            running, queued, auto = self._active_counts_locked()
+            if running + queued >= ACTIVE_JOBS_MAX:
+                return False, (f"調査が上限（実行中{running}件＋待ち{queued}件）"
+                               "に達しているため")
+            if trigger not in ("manual", "periodic"):
+                if auto >= AUTO_JOBS_MAX:
+                    return False, f"自動調査が上限（{AUTO_JOBS_MAX}件）に達しているため"
+                while self._auto_job_starts and \
+                        self._auto_job_starts[0] < now - DETECTION_BURST_WINDOW_SEC:
+                    self._auto_job_starts.popleft()
+                if len(self._auto_job_starts) >= DETECTION_BURST_MAX:
+                    return False, (f"検知が集中しているため"
+                                   f"（{DETECTION_BURST_WINDOW_SEC // 60}分に"
+                                   f"自動調査{DETECTION_BURST_MAX}件まで）")
+            return True, ""
+
+    def note_suppressed_detection(self, signature, label, trigger, reason,
+                                  now=None):
+        """間引いた検知を記録する。まとめて1件の通知にする（隠さない）。"""
+        now = time.time() if now is None else now
+        with self.jobs_lock:
+            if any(s["signature"] == signature for s in self._suppressed):
+                return
+            self._suppressed.append({
+                "signature": signature, "label": label, "trigger": trigger,
+                "reason": reason, "at": now})
+            self._suppressed = self._suppressed[-50:]
+            self._suppressed_total += 1
+        self.events.appendleft({
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "trigger": trigger,
+            "question": f"（間引き）{label}: {reason}自動調査を始めませんでした",
+            "signature": signature, "label": label, "ignored": False})
+
+    def _flush_suppressed_summary(self, now=None):
+        """間引いた検知が溜まっていたら、まとめてチャットに知らせる。"""
+        now = time.time() if now is None else now
+        with self.jobs_lock:
+            if not self._suppressed:
+                return False
+            if now - self._suppressed[0]["at"] < SUPPRESSED_SUMMARY_DELAY_SEC:
+                return False
+            items, self._suppressed = self._suppressed, []
+        labels = "、".join(i["label"] for i in items[:10])
+        if len(items) > 10:
+            labels += f" ほか{len(items) - 10}件"
+        self.chat_add({
+            "id": secrets.token_hex(6), "role": "assistant",
+            "text": (f"検知が集中したため、{len(items)}件の自動調査を"
+                     f"間引きました（対象: {labels}）。"
+                     "ホストに負荷をかけないための制限です。"
+                     "気になる対象はチャットで聞いてください。"
+                     "同じ異常が続いていれば、落ち着いた頃に再検知します。"),
+            "status": "done", "steps": [], "judgement": None,
+            "report": None, "time": datetime.now().strftime("%H:%M")})
+        return True
+
     def start_job(self, trigger, question, chat_msg_id=None, notify_mode="always"):
+        """調査を受け付けてキューに入れる。上限超過なら None。
+
+        実行は単一ワーカーが優先度順（手動 > 検知 > 定期）に回す。
+        """
+        now = time.time()
         job_id = secrets.token_hex(6)
         job = {"id": job_id, "trigger": trigger, "question": question,
                "status": "queued", "steps": [], "judgement": None,
                "report": None, "report_file": None, "chat_msg_id": chat_msg_id,
                "notify_mode": notify_mode,
                "created": datetime.now().strftime("%H:%M:%S"),
-               "created_at": time.time()}
-        with self.jobs_lock:
+               "created_at": now}
+        with self._job_cond:
+            ok, _reason = self.job_admission(trigger, now=now)
+            if not ok:
+                return None
             self._prune_jobs_locked()
             self.jobs[job_id] = job
             self.job_cancel[job_id] = threading.Event()
-        threading.Thread(target=self._run_job, args=(job,), daemon=True).start()
+            self._job_queue.append(job)
+            if trigger not in ("manual", "periodic"):
+                self._auto_job_starts.append(now)
+            self._job_cond.notify()
         return job
 
-    def cancel_job(self, job_id):
+    def _job_worker_loop(self):
+        while True:
+            with self._job_cond:
+                while not self._job_queue:
+                    self._job_cond.wait()
+                # 優先度順、同順位は古い順。停止済みは捨てる
+                self._job_queue.sort(
+                    key=lambda j: (self._job_priority(j["trigger"]),
+                                   j["created_at"]))
+                job = self._job_queue.pop(0)
+            if job["status"] == "cancelled":
+                continue
+            try:
+                self._run_job(job)
+            except Exception:  # noqa: BLE001 ワーカーは絶対に死なせない
+                with self.jobs_lock:
+                    if job["status"] not in ("done", "cancelled"):
+                        job["status"] = "error"
+                        job["report"] = ("調査中に問題が発生しました。"
+                                          "少し待ってからもう一度試してください。")
+                try:
+                    self._finish_chat(job)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def cancel_job(self, job_id, reason=None):
         """調査中のジョブを止める。止められたら True。
 
         状態は即「cancelled」にし、実行スレッド側は後から上書きしない。
         生成中なら llama-server への接続も閉じて止める。
+        reason は時間上限などの打ち切り理由（表示用）。
         """
         with self.jobs_lock:
             job = self.jobs.get(job_id or "")
@@ -499,7 +654,9 @@ class App:
                 event.set()
             job["status"] = "cancelled"
             job["judgement"] = None
-            job["report"] = "停止しました"
+            job["report"] = reason or "停止しました"
+            self._job_queue = [j for j in self._job_queue
+                               if j["id"] != job_id]
             client = self.job_clients.get(job_id)
         if client is not None:
             client.cancel()
@@ -534,61 +691,74 @@ class App:
                              steps=list(job["steps"]))
 
     def _run_job(self, job):
+        """単一ワーカーから呼ばれる。ここでは直列実行が保証されている。"""
         cancel_event = self.job_cancel.get(job["id"])
+        timer = None
         try:
-            with self.model_lock:
-                with self.jobs_lock:
-                    if job["status"] == "cancelled":
-                        return  # 順番待ち中に停止された
-                    job["status"] = "running"
-                if job.get("chat_msg_id"):
-                    self.chat_update(job["chat_msg_id"], status="running",
-                                     job_id=job["id"])
-                client = LlamaClient(self.llama_url)
-                with self.jobs_lock:
-                    self.job_clients[job["id"]] = client
-                    already_cancelled = job["status"] == "cancelled"
-                if already_cancelled:
-                    client.cancel()
+            with self.jobs_lock:
+                if job["status"] == "cancelled":
+                    return  # 順番待ち中に停止された
+                job["status"] = "running"
+                job["started_at"] = time.time()
+            if job.get("chat_msg_id"):
+                self.chat_update(job["chat_msg_id"], status="running",
+                                 job_id=job["id"])
+            # 時間上限: 固まった調査がキューとCPUを占有し続けないように
+            timer = threading.Timer(
+                JOB_TIMEOUT_SEC, self.cancel_job,
+                args=(job["id"],),
+                kwargs={"reason": (f"調査が時間上限（{JOB_TIMEOUT_SEC // 60}分）"
+                                   "を超えたため打ち切りました。"
+                                   "質問を絞って再度試してください。")})
+            timer.daemon = True
+            timer.start()
+            client = LlamaClient(self.llama_url)
+            with self.jobs_lock:
+                self.job_clients[job["id"]] = client
+                already_cancelled = job["status"] == "cancelled"
+            if already_cancelled:
+                client.cancel()
+                return
+            if not client.health():
+                if job["status"] == "cancelled":
                     return
-                if not client.health():
-                    if job["status"] == "cancelled":
-                        return
-                    job["status"] = "error"
-                    job["report"] = ("モデルサーバー（llama-server）に接続できません。"
-                                      "先に ./serve.sh で起動してください。")
-                    self._finish_chat(job)
-                    return
-                toolbox = self.toolbox()
-                try:
-                    judgement, report, _ = investigate(
-                        client, toolbox, job["question"],
-                        log=lambda s: self._job_step(job, s),
-                        cancel_event=cancel_event)
-                    report = clean_report(report)
-                except InvestigationCancelled:
-                    return  # cancel_job 側で「停止しました」保存済み
-                except Exception:  # noqa: BLE001
-                    if job["status"] == "cancelled":
-                        return
-                    job["status"] = "error"
-                    # 生の例外文字列（HTTP 400 等）は画面に出さない
-                    job["report"] = ("調査中に問題が発生しました。"
-                                      "少し待ってから、質問を絞って"
-                                      "もう一度試してください。")
-                    self._finish_chat(job)
-                    return
-                with self.jobs_lock:
-                    if job["status"] == "cancelled":
-                        return  # 完了直前に停止されたら結果は捨てる
-                    job["judgement"] = judgement
-                    job["report"] = report
-                    job["status"] = "done"
-                path = save_report(job["trigger"], job["question"], judgement,
-                                   report, toolbox.calls)
-                job["report_file"] = os.path.basename(path)[:-3] + ".json"
+                job["status"] = "error"
+                job["report"] = ("モデルサーバー（llama-server）に接続できません。"
+                                  + self._llama_restart_note())
                 self._finish_chat(job)
+                return
+            toolbox = self.toolbox()
+            try:
+                judgement, report, _ = investigate(
+                    client, toolbox, job["question"],
+                    log=lambda s: self._job_step(job, s),
+                    cancel_event=cancel_event)
+                report = clean_report(report)
+            except InvestigationCancelled:
+                return  # cancel_job 側で理由を保存済み
+            except Exception:  # noqa: BLE001
+                if job["status"] == "cancelled":
+                    return
+                job["status"] = "error"
+                # 生の例外文字列（HTTP 400 等）は画面に出さない
+                job["report"] = ("調査中に問題が発生しました。"
+                                  "少し待ってから、質問を絞って"
+                                  "もう一度試してください。")
+                self._finish_chat(job)
+                return
+            with self.jobs_lock:
+                if job["status"] == "cancelled":
+                    return  # 完了直前に停止されたら結果は捨てる
+                job["judgement"] = judgement
+                job["report"] = report
+                job["status"] = "done"
+            path = save_report(job["trigger"], job["question"], judgement,
+                               report, toolbox.calls)
+            job["report_file"] = os.path.basename(path)[:-3] + ".json"
+            self._finish_chat(job)
         finally:
+            if timer is not None:
+                timer.cancel()
             with self.jobs_lock:
                 self.job_clients.pop(job["id"], None)
 
@@ -645,6 +815,12 @@ class App:
                    for j in self.jobs.values())
         if busy and not emergency:
             return False  # 調査が終わるまで待つ
+        # 緊急時はバックオフ待ちを飛ばすが、ブレーカー開放中
+        # （再起動が繰り返し失敗している）は再起動を重ねない
+        started, _msg = self._request_llama_restart(
+            kind, "メモリ自己防衛", now=now, bypass_backoff=emergency)
+        if not started:
+            return False
         self._last_llama_restart = now
         self.chat_add({"id": secrets.token_hex(6), "role": "assistant",
                        "text": (f"メモリ自己防衛: llama-server RSS {rss}MB"
@@ -654,15 +830,244 @@ class App:
                        "status": "done", "steps": [], "judgement": None,
                        "report": None,
                        "time": datetime.now().strftime("%H:%M")})
-        threading.Thread(target=self._restart_llama, args=(kind,),
-                         daemon=True).start()
         return True
+
+    # ---- モデル異常終了・再起動ループ対策
+    def llama_restart_state(self, now=None):
+        now = time.time() if now is None else now
+        return {
+            "restarting": self._llama_restarting,
+            "failures": self._llama_failures,
+            "breaker_open": now < self._llama_breaker_until,
+            "breaker_until_in_sec": max(
+                0, int(self._llama_breaker_until - now))
+            if now < self._llama_breaker_until else None,
+            "next_retry_in_sec": max(
+                0, int(self._llama_next_retry_at - now))
+            if now < self._llama_next_retry_at else None,
+            "last_error": self._llama_last_error,
+        }
+
+    def _llama_restart_note(self, now=None):
+        """モデル未接続時の案内（自動再起動の状態を正直に出す）。"""
+        st = self.llama_restart_state(now)
+        if st["restarting"]:
+            return "自動で再起動中です。少し待ってから再度試してください。"
+        if st["breaker_open"]:
+            return (f"再起動が{st['failures']}回連続で失敗したため、"
+                    f"自動再起動を約{max(1, st['breaker_until_in_sec'] // 60)}分"
+                    "止めています。server.log を確認してください"
+                    "（設定タブのモデル切替で手動再試行できます）。")
+        if st["next_retry_in_sec"] is not None:
+            return (f"自動再起動を約{st['next_retry_in_sec']}秒後に"
+                    "試みます（失敗が続く場合は間隔を空けます）。")
+        return "自動再起動を試みます。少し待ってから再度試してください。"
+
+    def _record_llama_restart_result(self, ok, detail, reason, now=None):
+        """再起動結果を記録し、バックオフ/ブレーカーを更新する。通知文を返す。"""
+        now = time.time() if now is None else now
+        with self._llama_restart_lock:
+            self._llama_restarting = False
+            if ok:
+                recovered = self._llama_failures > 0
+                self._llama_failures = 0
+                self._llama_next_retry_at = 0.0
+                self._llama_breaker_until = 0.0
+                self._llama_last_error = None
+                self._llama_unhealthy_since = None
+                return ("モデルサーバーが復旧しました。" if recovered else None)
+            self._llama_failures += 1
+            self._llama_last_error = detail or "再起動に失敗しました"
+            failures = self._llama_failures
+            backoff = LLAMA_RESTART_BACKOFF_SEC[
+                min(failures - 1, len(LLAMA_RESTART_BACKOFF_SEC) - 1)]
+            self._llama_next_retry_at = now + backoff
+            if failures >= LLAMA_RESTART_MAX_FAILURES:
+                self._llama_breaker_until = now + LLAMA_BREAKER_OPEN_SEC
+                self._llama_next_retry_at = self._llama_breaker_until
+                return (f"モデルサーバーの再起動が{failures}回連続で失敗したため、"
+                        f"自動再起動を{LLAMA_BREAKER_OPEN_SEC // 60}分止めます"
+                        f"（{reason}）。ホストに負荷をかけ続けないための措置です。"
+                        "server.log を確認してください。"
+                        "設定タブのモデル切替で手動再試行できます。")
+            return None
+
+    def _restart_llama_tracked(self, kind, reason):
+        try:
+            ok, detail = self._restart_llama(kind)
+        except Exception as e:  # noqa: BLE001
+            ok, detail = False, str(e)
+        notice = self._record_llama_restart_result(ok, detail, reason)
+        if notice:
+            self.chat_add({"id": secrets.token_hex(6), "role": "assistant",
+                           "text": notice, "status": "done", "steps": [],
+                           "judgement": None, "report": None,
+                           "time": datetime.now().strftime("%H:%M")})
+
+    def _request_llama_restart(self, kind, reason, now=None,
+                               bypass_backoff=False):
+        """条件を満たせば裏で再起動を始める。(開始したか, 理由)"""
+        now = time.time() if now is None else now
+        with self._llama_restart_lock:
+            if self._llama_restarting:
+                return False, "再起動中です"
+            if now < self._llama_breaker_until:
+                return False, "自動再起動を止めています（連続失敗のため）"
+            if not bypass_backoff and now < self._llama_next_retry_at:
+                return False, "バックオフ中です"
+            self._llama_restarting = True
+        threading.Thread(target=self._restart_llama_tracked,
+                         args=(kind, reason), daemon=True).start()
+        return True, ""
+
+    def _model_supervisor(self, now=None):
+        """llama-server が落ちていたら、間隔を空けて自動再起動する。
+
+        - 起動直後/モデル読み込み中の猶予を置く
+        - 調査中は再起動しない（調査のエラー/時間上限で終わるのを待つ）
+        - 失敗が続けばバックオフ→ブレーカーで止めて通知する
+        再起動を開始したら True。
+        """
+        now = time.time() if now is None else now
+        if not self.config or self._llama_restarting:
+            return False
+        # 自前で起動する構成（127.0.0.1:8080）の時だけ監督する。
+        # 外部管理の llama-server を勝手に再起動しに行かない。
+        if self.llama_url.rstrip("/") != "http://127.0.0.1:8080":
+            return False
+        kind = (self.config or {}).get("model_kind", "q4")
+        if kind not in MODELS:
+            kind = "q4"
+        if not os.path.isfile(os.path.join(MODEL_DIR, MODELS[kind]["file"])):
+            return False  # モデル未取得なら起動しようがない
+        if self.model_dl.get(kind, {}).get("status") == "downloading":
+            return False
+        if self.model_health():
+            self._llama_unhealthy_since = None
+            if self._llama_failures:
+                # 外部で復旧した。失敗カウントを戻す
+                self._record_llama_restart_result(True, "", "復旧確認", now=now)
+            return False
+        if self._llama_unhealthy_since is None:
+            self._llama_unhealthy_since = now
+            return False
+        if now - self._llama_unhealthy_since < LLAMA_UNHEALTHY_GRACE_SEC:
+            return False
+        if any(j["status"] in ("queued", "running")
+               for j in self.jobs.values()):
+            return False
+        started, _msg = self._request_llama_restart(
+            kind, "モデル異常終了", now=now)
+        return started
+
+    # ---- リソース表示（CPU/メモリ。安定性確認用、読み取りのみ）
+    @staticmethod
+    def _read_meminfo_mb(meminfo_path="/proc/meminfo"):
+        vals = {}
+        try:
+            with open(meminfo_path) as f:
+                for line in f:
+                    k, _, v = line.partition(":")
+                    if k in ("MemTotal", "MemAvailable",
+                             "SwapTotal", "SwapFree"):
+                        vals[k] = int(v.split()[0]) // 1024
+        except (OSError, ValueError, IndexError):
+            return {}
+        return vals
+
+    @staticmethod
+    def _host_cpu_times(stat_path="/proc/stat"):
+        try:
+            with open(stat_path) as f:
+                parts = f.readline().split()
+            nums = [int(x) for x in parts[1:]]
+            idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+            return sum(nums), idle
+        except (OSError, ValueError, IndexError):
+            return None
+
+    @staticmethod
+    def _proc_cpu_ticks(pid, proc_root="/proc"):
+        try:
+            with open(f"{proc_root}/{pid}/stat") as f:
+                rest = f.read().rsplit(")", 1)[1].split()
+            # rest[0]=state(field3) なので utime=field14 は rest[11]
+            return int(rest[11]) + int(rest[12])
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def _cpu_percent(self, key, total, idle_or_ticks, now, is_host):
+        """前回サンプルとの差分でCPU%を出す。初回/間隔不足は None。"""
+        prev = self._resource_cache.get(key)
+        self._resource_cache[key] = (now, total, idle_or_ticks)
+        if not prev or now - prev[0] < 0.5:
+            return None
+        dt = now - prev[0]
+        if is_host:
+            d_total, d_idle = total - prev[1], idle_or_ticks - prev[2]
+            if d_total <= 0:
+                return None
+            return round(max(0.0, (1 - d_idle / d_total) * 100), 1)
+        d_ticks = idle_or_ticks - prev[2]
+        if d_ticks < 0:
+            return None
+        try:
+            clk = os.sysconf("SC_CLK_TCK")
+        except (ValueError, OSError, AttributeError):
+            clk = 100
+        # マルチスレッド分は100%を超えうる（コア数ぶんが上限）
+        return round(d_ticks / clk / dt * 100, 1)
+
+    def resources(self, now=None):
+        now = time.time() if now is None else now
+        mem = self._read_meminfo_mb()
+        host = self._host_cpu_times()
+        host_cpu = self._cpu_percent("host", host[0], host[1], now, True) \
+            if host else None
+
+        def proc_info(key, pids):
+            rss = sum(self._rss_mb(p) or 0 for p in pids) if pids else None
+            ticks = [self._proc_cpu_ticks(p) for p in pids]
+            ticks = sum(t for t in ticks if t is not None) \
+                if any(t is not None for t in ticks) else None
+            cpu = self._cpu_percent(key, 0, ticks, now, False) \
+                if ticks is not None else None
+            return {"pids": pids, "rss_mb": rss, "cpu_percent": cpu}
+
+        with self.jobs_lock:
+            running, queued, auto = self._active_counts_locked()
+            suppressed_pending = len(self._suppressed)
+        return {
+            "host_cpu_percent": host_cpu,
+            "cpu_count": os.cpu_count(),
+            "mem_total_mb": mem.get("MemTotal"),
+            "mem_available_mb": mem.get("MemAvailable"),
+            "mem_used_percent": round(
+                (1 - mem["MemAvailable"] / mem["MemTotal"]) * 100, 1)
+            if mem.get("MemTotal") and mem.get("MemAvailable") is not None
+            else None,
+            "swap_total_mb": mem.get("SwapTotal"),
+            "swap_used_mb": (mem["SwapTotal"] - mem.get("SwapFree", 0))
+            if mem.get("SwapTotal") is not None else None,
+            "llama": proc_info("llama", self._llama_pids()),
+            "webui": proc_info("webui", [os.getpid()]),
+            "jobs": {"running": running, "queued": queued, "auto": auto,
+                     "running_max": JOB_RUNNING_MAX,
+                     "queue_max": JOB_QUEUE_MAX,
+                     "auto_max": AUTO_JOBS_MAX},
+            "suppressed_pending": suppressed_pending,
+            "suppressed_total": self._suppressed_total,
+            "llama_restart": self.llama_restart_state(now),
+            "uptime_sec": int(now - self.started_at),
+        }
 
     def _scheduler_loop(self):
         # 起動直後は走らせず、設定間隔ごとにチェックする。設定変更は次回から反映。
         while not self._scheduler_stop.wait(5):
             if not self.config:
                 continue
+            self._flush_suppressed_summary()
+            self._model_supervisor()
             self._memory_guard()
             interval_min = self.setting("check_interval_min") or 0
             # テスト/調整用に秒指定があれば優先（画面からは分単位のみ）
@@ -693,9 +1098,15 @@ class App:
         """(ok, message) を返す。DLが必要なら裏で取得し、完了後に切替。"""
         if kind not in MODELS:
             return False, "モデルは q4 か q8 を選んでください"
+        if self._llama_restarting:
+            return False, "モデル再起動中です。終わってから切り替えてください"
         if (self.config or {}).get("model_kind") == kind and \
                 os.path.isfile(os.path.join(MODEL_DIR, MODELS[kind]["file"])):
-            return True, f"既に {MODELS[kind]['label']} を使っています"
+            if self.model_health():
+                return True, f"既に {MODELS[kind]['label']} を使っています"
+            # 同じモデルでも、落ちている/ブレーカー開放中なら
+            # 手動再試行として再起動する
+            return True, self._apply_model(kind)
         if self.model_dl.get(kind, {}).get("status") == "downloading":
             return True, f"{MODELS[kind]['label']} をダウンロード中です"
         path = os.path.join(MODEL_DIR, MODELS[kind]["file"])
@@ -762,7 +1173,15 @@ class App:
     def _apply_model(self, kind):
         self.config["model_kind"] = kind
         save_config(self.config)
-        ok, detail = self._restart_llama(kind)
+        # 手動切替はブレーカー開放中でも試せる（人の判断を優先）。
+        # 結果は記録し、成功すれば失敗カウント/ブレーカーを戻す。
+        with self._llama_restart_lock:
+            self._llama_restarting = True
+        try:
+            ok, detail = self._restart_llama(kind)
+        except Exception as e:  # noqa: BLE001
+            ok, detail = False, str(e)
+        self._record_llama_restart_result(ok, detail, "手動モデル切替")
         label = MODELS[kind]["label"]
         if ok:
             return f"モデルを {label} に切り替えました"
@@ -889,22 +1308,27 @@ class App:
                         if self.is_ignored(signature):
                             dq.clear()
                             continue
-                        # 調査が積み上がっている間は新しい自動調査を始めない
-                        # （クールダウンを消費しないので、空けば次に検知できる）
-                        if sum(1 for j in self.jobs.values()
-                               if j["status"] in ("queued", "running")) \
-                                >= ACTIVE_JOBS_MAX:
+                        # 同じ検知の調査が進行中なら重ねて始めない
+                        # （クールダウンを消費しない）
+                        if any(j["trigger"] == name and j["status"] in
+                               ("queued", "running") for j in self.jobs.values()):
                             dq.clear()
                             continue
+                        # 調査数の上限/検知集中の間引き。原因調査OFFの
+                        # 通知だけなら負荷にならないので制限しない。
+                        # 間引いた検知は記録してまとめて通知し、
+                        # クールダウンは消費しない（空けば再検知できる）。
+                        if self.setting("deep_dive"):
+                            ok, reason = self.job_admission(name, now=now)
+                            if not ok:
+                                self.note_suppressed_detection(
+                                    signature, label, name, reason, now=now)
+                                dq.clear()
+                                continue
                         # 同じ検知（同じサービス/同じ内容）はクールダウン中
                         # （既定6時間、設定可）再発火させない。
                         # 再起動をまたいでも効く永続クールダウン。
                         if not self.claim_detection(signature, now):
-                            dq.clear()
-                            continue
-                        # 同じ検知の調査が進行中なら重ねて始めない
-                        if any(j["trigger"] == name and j["status"] in
-                               ("queued", "running") for j in self.jobs.values()):
                             dq.clear()
                             continue
                         dq.clear()
@@ -941,6 +1365,18 @@ class App:
                             "detection_trigger": name,
                             "time": datetime.now().strftime("%H:%M")})
                         job = self.start_job(name, question, chat_msg_id=msg["id"])
+                        if job is None:
+                            # 受付確認と開始の間に上限に達した（競合）。
+                            # 黙って消さず、理由を残す。
+                            self.note_suppressed_detection(
+                                signature, label, name,
+                                "調査が上限に達しているため", now=now)
+                            self.chat_update(
+                                msg["id"], status="done",
+                                report=("調査が上限に達しているため、"
+                                        "この検知の自動調査は間引きました。"
+                                        "気になる場合はチャットで聞いてください。"))
+                            continue
                         self.chat_update(msg["id"], job_id=job["id"])
             time.sleep(0.5)
         for f in files.values():
@@ -1126,6 +1562,9 @@ class Handler(BaseHTTPRequestHandler):
                               .strftime("%H:%M:%S") if APP.last_check_at else None),
             "uptime_sec": int(time.time() - APP.started_at),
             "active_jobs": APP.active_jobs() if cfg else [],
+            # ホストのリソース情報は認証後にだけ出す（LANで未ログインの
+            # 相手にサーバー状態を見せない）
+            "resources": APP.resources() if (cfg and self.authed()) else None,
         })
 
     def api_model_status(self):
@@ -1238,6 +1677,15 @@ class Handler(BaseHTTPRequestHandler):
                             "judgement": None, "report": None, "job_id": None,
                             "time": now})
         job = APP.start_job("manual", question, chat_msg_id=msg["id"])
+        if job is None:
+            # キュー上限。無限に積まず、理由をその場で返す
+            text = (f"調査が上限（実行中{JOB_RUNNING_MAX}件＋"
+                    f"待ち{JOB_QUEUE_MAX}件まで）に達しています。"
+                    "終わるのを待ってから、もう一度聞いてください。")
+            APP.chat_update(msg["id"], status="done", text=text)
+            return self.send_json({"ok": False, "busy": True,
+                                   "message": text,
+                                   "message_id": msg["id"]})
         APP.chat_update(msg["id"], job_id=job["id"])
         self.send_json({"job_id": job["id"], "message_id": msg["id"]})
 
@@ -1619,7 +2067,7 @@ table{display:block;overflow-x:auto}td:first-child{white-space:normal}}
 <span id="hdr-badges" class="row" style="margin-left:auto"></span></header>
 <main id="app">読み込み中…</main>
 <script>
-let S=null, csrf=null, tab="chat", chatPoll=null;
+let S=null, csrf=null, tab="chat", chatPoll=null, statusPoll=null;
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(path,opt={}){
@@ -1662,7 +2110,8 @@ async function boot(){
     (S.demo?'<span class="badge warn">デモモード</span>':"")+
     (active?`<span class="badge warn">調査中 ${active}件</span>`:"")+
     (S.setup_done?(S.bind==="lan"?'<span class="badge warn">LAN</span>':'<span class="badge ok">デバイス内</span>'):"")+
-    (S.setup_done&&S.authed?(S.model_ok?'<span class="badge ok">接続OK</span>':'<span class="badge bad">未接続</span>'):"");
+    (S.setup_done&&S.authed?(S.model_ok?'<span class="badge ok">接続OK</span>':'<span class="badge bad">未接続</span>'):"")+
+    (S.resources&&S.resources.llama_restart&&S.resources.llama_restart.breaker_open?'<span class="badge bad">モデル停止中</span>':"");
   if(!S.setup_done) return viewSetup();
   if(!S.authed) return viewLogin();
   viewDashboard();
@@ -1748,6 +2197,7 @@ function viewLogin(){
 /* ---------- 管理画面 ---------- */
 function viewDashboard(){
   if(chatPoll){clearInterval(chatPoll);chatPoll=null;}
+  if(statusPoll){clearInterval(statusPoll);statusPoll=null;}
   $("#app").innerHTML=`
   <div class="tabs">
     <button data-t="chat">チャット</button><button data-t="status">監視</button>
@@ -1763,6 +2213,28 @@ function viewDashboard(){
   ({status:tabStatus,chat:tabChat,reports:tabReports,settings:tabSettings})[tab]();
 }
 
+function fmtMb(v){return v==null?"不明":(v>=1024?(v/1024).toFixed(1)+"GB":v+"MB");}
+function fmtCpu(v){return v==null?"計測中…":v+"%";}
+function resourcesHtml(r){
+  if(!r) return '<p class="muted">リソース情報を取得できません</p>';
+  const lr=r.llama_restart||{};
+  const restart=lr.breaker_open
+    ?`<span class="j-障害">自動再起動を停止中</span>（連続${lr.failures}回失敗、あと約${Math.ceil((lr.breaker_until_in_sec||0)/60)}分。設定タブのモデル切替で手動再試行できます）`
+    :lr.restarting?'<span class="j-注意">再起動中</span>'
+    :lr.next_retry_in_sec!=null?`<span class="j-注意">再試行待ち</span>（あと約${lr.next_retry_in_sec}秒、連続失敗${lr.failures}回）`
+    :'<span class="j-正常">通常</span>';
+  return `<table>
+   <tr><td>CPU（ホスト）</td><td>${fmtCpu(r.host_cpu_percent)}${r.cpu_count?` / ${r.cpu_count}コア`:""}</td></tr>
+   <tr><td>メモリ（ホスト）</td><td>使用 ${r.mem_used_percent==null?"不明":r.mem_used_percent+"%"}（空き ${fmtMb(r.mem_available_mb)} / 全体 ${fmtMb(r.mem_total_mb)}）</td></tr>
+   <tr><td>swap</td><td>${fmtMb(r.swap_used_mb)} / ${fmtMb(r.swap_total_mb)}</td></tr>
+   <tr><td>llama-server</td><td>${r.llama.pids.length?`CPU ${fmtCpu(r.llama.cpu_percent)} / RSS ${fmtMb(r.llama.rss_mb)}`:'<span class="j-障害">動いていません</span>'}</td></tr>
+   <tr><td>管理画面</td><td>CPU ${fmtCpu(r.webui.cpu_percent)} / RSS ${fmtMb(r.webui.rss_mb)}</td></tr>
+   <tr><td>調査キュー</td><td>実行中 ${r.jobs.running}/${r.jobs.running_max}件、待ち ${r.jobs.queued}/${r.jobs.queue_max}件（うち自動調査 ${r.jobs.auto}/${r.jobs.auto_max}件）</td></tr>
+   <tr><td>間引いた検知</td><td>累計 ${r.suppressed_total}件${r.suppressed_pending?`（未通知 ${r.suppressed_pending}件）`:""}</td></tr>
+   <tr><td>モデル再起動</td><td>${restart}${lr.last_error?` <span class="muted">${esc(lr.last_error)}</span>`:""}</td></tr>
+   <tr><td>稼働時間</td><td>${Math.floor(r.uptime_sec/3600)}時間${Math.floor(r.uptime_sec%3600/60)}分</td></tr>
+  </table><p class="muted">5秒ごとに更新。CPU%は前回計測との差分（プロセス分はマルチスレッドで100%を超えることがあります）。</p>`;
+}
 async function tabStatus(){
   const d=await api("/api/reports").catch(()=>({reports:[],events:[]}));
   const st=await api("/api/state").catch(()=>S); S=st;
@@ -1790,7 +2262,16 @@ async function tabStatus(){
     <button id="w-stop" class="sub">監視を停止</button>
     ${S.demo?'<button id="inject" class="sub">疑似障害を発生させる（502頻発）</button>':""}
   </div><div class="err" id="err"></div><p class="muted" id="msg"></p></div>
+  <div class="card"><h2>リソース（安定性確認）</h2><div id="resources">${resourcesHtml(st.resources)}</div></div>
   <div class="card"><h2>最近の検知</h2>${eventsHtml(d.events)}</div>`;
+  // リソースだけ5秒ごとに差し替える（全体再描画でスクロール/操作を邪魔しない）
+  if(statusPoll) clearInterval(statusPoll);
+  statusPoll=setInterval(async()=>{
+    const el=$("#resources");
+    if(tab!=="status"||!el){clearInterval(statusPoll);statusPoll=null;return;}
+    try{const s2=await api("/api/state");S=s2;el.innerHTML=resourcesHtml(s2.resources);}
+    catch(e){/* 次回に再試行 */}
+  },5000);
   const gc=$("#go-chat"); if(gc) gc.onclick=()=>{tab="chat";viewDashboard();};
   bindIgnoreButtons($("#tabbody"),tabStatus);
   document.querySelectorAll("[data-cancel]").forEach(b=>b.onclick=async()=>{

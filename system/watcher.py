@@ -146,8 +146,16 @@ def run_investigation(client, toolbox, trigger, question):
     return judgement, report
 
 
+# 検知集中時の間引き（CLI監視でも調査を無制限に積み上げない）。
+# 調査は直列実行だが、終わった直後に次の検知が連続すると
+# ホストのCPUを占有し続けるため、開始レートにも上限を置く。
+BURST_WINDOW_SEC = 600
+BURST_MAX = 3
+
+
 def watch(client, toolbox, log_paths, poll=1.0, duration=None, stop_after_first=False,
-          cooldown_sec=COOLDOWN_SEC, ignored_signatures=()):
+          cooldown_sec=COOLDOWN_SEC, ignored_signatures=(),
+          burst_window_sec=BURST_WINDOW_SEC, burst_max=BURST_MAX):
     """ログを tail して一次検知→調査。duration 秒で終了（デモ用）。"""
     if not log_paths:
         print("監視対象ログが未設定のため検知しません")
@@ -159,6 +167,8 @@ def watch(client, toolbox, log_paths, poll=1.0, duration=None, stop_after_first=
         files[p] = f
     hits = {name: deque() for name, *_ in PATTERNS}
     last_fired = {}
+    investigation_starts = deque()  # 間引き判定用の開始時刻
+    suppressed = 0
     start = time.time()
     print(f"監視開始: {log_paths}")
     while duration is None or time.time() - start < duration:
@@ -177,7 +187,21 @@ def watch(client, toolbox, log_paths, poll=1.0, duration=None, stop_after_first=
                         dq.clear()
                         continue
                     if len(dq) >= thresh and now - last_fired.get(sig, 0) > cooldown_sec:
+                        while investigation_starts and \
+                                investigation_starts[0] < now - burst_window_sec:
+                            investigation_starts.popleft()
+                        if len(investigation_starts) >= burst_max:
+                            # 間引く。黙って捨てず、件数を出して
+                            # クールダウンは消費しない（落ち着けば再検知）
+                            suppressed += 1
+                            print(f"検知が集中しているため間引きました"
+                                  f"（累計{suppressed}件）: {name} "
+                                  f"{detection_label(name, line)}",
+                                  flush=True)
+                            dq.clear()
+                            continue
                         last_fired[sig] = now
+                        investigation_starts.append(now)
                         dq.clear()
                         run_investigation(
                             client, toolbox, name,

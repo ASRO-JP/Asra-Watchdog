@@ -541,6 +541,182 @@ def main():
     print("ok: serve.sh/install.sh にメモリ上限（ctx4096/parallel1/cache-ram0/"
           "MemoryMax/swap0）")
 
+    # 調査処理数の上限: 実行1+待ち3まで。超えた手動質問は受け付けない
+    app2 = webui.App()
+    jobs = [app2.start_job("manual", f"質問{i}") for i in range(4)]
+    assert all(jobs), jobs
+    assert app2.start_job("manual", "5件目") is None
+    ok, reason = app2.job_admission("manual")
+    assert not ok and "上限" in reason, reason
+    for j in jobs:
+        app2.cancel_job(j["id"])
+    time.sleep(0.3)
+    print("ok: 調査キュー上限（実行1+待ち3、超えたら受け付けない）")
+
+    # 自動調査の上限と検知集中の間引き。手動の枠は残る
+    app3 = webui.App()
+    auto1 = app3.start_job("service_fail", "自動1")
+    auto2 = app3.start_job("oom", "自動2")
+    assert auto1 and auto2
+    assert app3.start_job("disk_full", "自動3") is None
+    manual = app3.start_job("manual", "手動は入る")
+    assert manual, "自動調査で手動の枠を塞がない"
+    for j in (auto1, auto2, manual):
+        app3.cancel_job(j["id"])
+    time.sleep(0.3)
+    # 直近10分に自動調査を上限まで開始していたら間引く
+    now = time.time()
+    for _ in range(webui.DETECTION_BURST_MAX):
+        app3._auto_job_starts.append(now)
+    ok, reason = app3.job_admission("service_fail", now=now)
+    assert not ok and "集中" in reason, reason
+    ok, _ = app3.job_admission("manual", now=now)
+    assert ok, "間引き中でも手動は受け付ける"
+    print("ok: 自動調査上限/検知集中の間引き（手動枠は確保）")
+
+    # 優先度: 待ち行列では手動 > 検知 > 定期チェック
+    app4 = webui.App()
+    first = app4.start_job("manual", "実行中")
+    for _ in range(50):
+        if first["status"] == "running":
+            break
+        time.sleep(0.1)
+    periodic = app4.start_job("periodic", "定期")
+    detection = app4.start_job("service_fail", "検知")
+    manual2 = app4.start_job("manual", "手動2")
+    assert periodic and detection and manual2
+    app4.cancel_job(first["id"])
+    for _ in range(50):
+        if manual2["status"] == "running":
+            break
+        time.sleep(0.1)
+    assert manual2["status"] == "running", \
+        (manual2["status"], detection["status"], periodic["status"])
+    for j in (periodic, detection, manual2):
+        app4.cancel_job(j["id"])
+    time.sleep(0.3)
+    print("ok: 調査の優先度（手動 > 検知 > 定期）")
+
+    # 間引いた検知は隠さず、まとめて通知する
+    app3.note_suppressed_detection(
+        "service_fail:a.service", "a.service", "service_fail",
+        "検知が集中しているため", now=now)
+    app3.note_suppressed_detection(
+        "oom:b.service", "b.service", "oom",
+        "検知が集中しているため", now=now)
+    assert app3._flush_suppressed_summary(now=now) is False  # まとめ待ち
+    assert app3._flush_suppressed_summary(
+        now=now + webui.SUPPRESSED_SUMMARY_DELAY_SEC + 1) is True
+    texts = [m.get("text") or "" for m in app3.chat_view()]
+    assert any("2件の自動調査を間引きました" in t and "a.service" in t
+               for t in texts), texts
+    assert app3._suppressed_total == 2
+    print("ok: 間引いた検知のまとめ通知")
+
+    # モデル再起動ループ対策: 連続失敗でバックオフ→ブレーカー開放→通知
+    app5 = webui.App()
+    app5.config = {"model_kind": "q4"}
+    notice = None
+    for i in range(webui.LLAMA_RESTART_MAX_FAILURES):
+        notice = app5._record_llama_restart_result(
+            False, "起動直後に終了", "テスト", now=1000.0 + i)
+    assert notice and "自動再起動を" in notice and "止めます" in notice, notice
+    st = app5.llama_restart_state(now=1010.0)
+    assert st["breaker_open"] and st["failures"] == \
+        webui.LLAMA_RESTART_MAX_FAILURES, st
+    started, _ = app5._request_llama_restart("q4", "テスト", now=1010.0)
+    assert started is False, "ブレーカー開放中は自動再起動しない"
+    assert "止めています" in app5._llama_restart_note(now=1010.0)
+    # 成功したら失敗カウントとブレーカーが戻る
+    app5._record_llama_restart_result(True, "", "テスト", now=2000.0)
+    st = app5.llama_restart_state(now=2000.0)
+    assert not st["breaker_open"] and st["failures"] == 0, st
+    # バックオフ: 1回失敗直後は再試行しない
+    app5._record_llama_restart_result(False, "x", "テスト", now=3000.0)
+    started, _ = app5._request_llama_restart("q4", "テスト", now=3001.0)
+    assert started is False
+    print("ok: 再起動バックオフ/サーキットブレーカー/復旧でリセット")
+
+    # モデル監督: 落ち続けたら猶予後に自動再起動、調査中は待つ
+    model_tmp = tempfile.mkdtemp(prefix="asra-model-test-")
+    with open(os.path.join(
+            model_tmp, webui.MODELS["q4"]["file"]), "wb") as f:
+        f.write(b"fake")
+    orig_model_dir = webui.MODEL_DIR
+    webui.MODEL_DIR = model_tmp
+    try:
+        app6 = webui.App()
+        app6.config = {"model_kind": "q4"}
+        app6.model_health = lambda: False
+        restarted6 = []
+        app6._restart_llama = \
+            lambda kind: restarted6.append(kind) or (True, "")
+        assert app6._model_supervisor(now=10000.0) is False  # 猶予開始
+        assert app6._model_supervisor(now=10030.0) is False  # 猶予中
+        app6.jobs["busy"] = {"id": "busy", "status": "running",
+                             "trigger": "manual", "question": "x",
+                             "steps": [], "created": "00:00:00",
+                             "created_at": 0}
+        assert app6._model_supervisor(now=10100.0) is False  # 調査中は待つ
+        del app6.jobs["busy"]
+        assert app6._model_supervisor(now=10101.0) is True
+        time.sleep(0.3)
+        assert restarted6 == ["q4"], restarted6
+    finally:
+        webui.MODEL_DIR = orig_model_dir
+    print("ok: モデル監督（猶予/調査中待機/異常終了で自動再起動）")
+
+    # リソース表示用データ（CPU/メモリ/キュー/再起動状態）
+    res = app6.resources()
+    for key in ("host_cpu_percent", "mem_total_mb", "mem_available_mb",
+                "swap_used_mb", "llama", "webui", "jobs",
+                "suppressed_total", "llama_restart", "uptime_sec"):
+        assert key in res, (key, res)
+    assert res["jobs"]["running_max"] == webui.JOB_RUNNING_MAX
+    assert res["jobs"]["queue_max"] == webui.JOB_QUEUE_MAX
+    assert res["webui"]["rss_mb"] and res["webui"]["rss_mb"] > 0, res
+    time.sleep(0.6)
+    res2 = app6.resources()
+    assert res2["host_cpu_percent"] is not None, res2
+    print("ok: リソース計測（CPU/メモリ/swap/キュー）")
+
+    # soak_test: /proc 解析と短時間ドライランでCSVが書ける
+    import csv as csv_mod
+    import subprocess
+    import soak_test
+    meminfo = os.path.join(tmp, "meminfo")
+    with open(meminfo, "w") as f:
+        f.write("MemTotal:       16384000 kB\n"
+                "MemAvailable:    8192000 kB\n"
+                "SwapTotal:       2097152 kB\n"
+                "SwapFree:        1048576 kB\n")
+    vals = soak_test.read_meminfo_mb(meminfo)
+    assert vals["MemTotal"] == 16000 and vals["SwapFree"] == 1024, vals
+    assert soak_test.cpu_percent((1000, 500), (2000, 750), 10, True) == 75.0
+    soak_csv = os.path.join(tmp, "soak.csv")
+    out = subprocess.run(
+        [sys.executable, os.path.join(here, "soak_test.py"),
+         "--dry-run", "--out", soak_csv,
+         "--llama-url", "http://127.0.0.1:9",
+         "--webui-url", ""],
+        capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, (out.stdout, out.stderr)
+    with open(soak_csv, encoding="utf-8") as f:
+        rows = list(csv_mod.DictReader(f))
+    assert len(rows) >= 2, rows
+    for key in ("timestamp_iso", "mem_available_mb", "swap_used_mb",
+                "llama_rss_mb", "llama_health", "inference_tok_per_sec"):
+        assert key in rows[0], rows[0]
+    assert rows[0]["llama_health"] == "ng", rows[0]  # 落ちていても記録する
+    print("ok: soak_test（解析/ドライランCSV/異常時も記録）")
+
+    # systemd/start.sh の再起動ループ上限
+    assert "StartLimitBurst=5" in install and "RestartSec=30" in install
+    start_sh = open(os.path.join(here, "start.sh"), encoding="utf-8").read()
+    assert "RESTART_DELAYS=(5 15 30 60 120)" in start_sh
+    assert "再起動を止めます" in start_sh
+    print("ok: systemd/start.sh に再起動回数・間隔の上限")
+
     print("\nALL PASS")
 
 
