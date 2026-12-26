@@ -482,13 +482,13 @@ def main():
     assert "system / --user どちらにもありません" in result, result
     print("ok: service_status は --user 側も見る")
 
-    # メモリ自己防衛: RSS上限超えで再起動、調査中は待つ、緊急時は即再起動
+    # メモリ自己防衛: 匿名メモリ上限超えで再起動、調査中は待つ、緊急時は即再起動
     app.config = {"model_kind": "q4"}
     app._llama_pids = lambda: [99999]
     restarted = []
     app._restart_llama = lambda kind: restarted.append(kind) or (True, "")
     app._mem_available_ratio = staticmethod(lambda *a, **k: 0.5)
-    app._rss_mb = staticmethod(lambda pid, *a, **k: 6000)  # 上限3584超え
+    app._rss_anon_mb = staticmethod(lambda pid, *a, **k: 4000)  # 上限3072超え
     assert app._memory_guard(now=100000.0) is True
     time.sleep(0.3)
     assert restarted == ["q4"], restarted
@@ -505,13 +505,16 @@ def main():
     assert app._memory_guard(now=200100.0) is True
     time.sleep(0.3)
     assert restarted == ["q4", "q4"], restarted
-    # RSSが上限内なら何もしない
+    # 匿名メモリが上限内なら何もしない（総RSSが高くても: mmapページ分）
     app._last_llama_restart = 0.0
-    app._rss_mb = staticmethod(lambda pid, *a, **k: 2000)
+    app._rss_anon_mb = staticmethod(lambda pid, *a, **k: 2411)
     app._mem_available_ratio = staticmethod(lambda *a, **k: 0.5)
     del app.jobs["busy"]
     assert app._memory_guard(now=300000.0) is False
-    print("ok: メモリ自己防衛（RSS上限/調査中待機/緊急再起動/クールダウン）")
+    # 匿名メモリが読めなければ総RSSでは判定しない（誤再起動防止）
+    app._rss_anon_mb = staticmethod(lambda pid, *a, **k: None)
+    assert app._memory_guard(now=300100.0) is False
+    print("ok: メモリ自己防衛（匿名メモリ上限/調査中待機/緊急再起動/クールダウン）")
 
     # ジョブ蓄積防止: 終了済みは上限まで間引かれる
     for i in range(webui.JOBS_MAX + 20):

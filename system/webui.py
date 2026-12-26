@@ -102,9 +102,14 @@ LLAMA_RESTART_BACKOFF_SEC = (30, 60, 120, 300, 600)
 LLAMA_RESTART_MAX_FAILURES = 5     # 連続失敗がこれに達したらブレーカー開放
 LLAMA_BREAKER_OPEN_SEC = 1800      # ブレーカー開放中は自動再起動しない
 LLAMA_UNHEALTHY_GRACE_SEC = 60     # 起動直後/読み込み中とみなす猶予
-# 自己防衛: llama-server の RSS がこれを超えたら（調査中でなければ）再起動して
-# メモリを解放する。serve.sh の MemoryMax（Q4=4G/Q8=6G）より少し手前。
-LLAMA_RSS_LIMIT_MB = {"q4": 3584, "q8": 5632}
+# 自己防衛: llama-server の匿名メモリ（RssAnon）がこれを超えたら
+# （調査中でなければ）再起動してメモリを解放する。
+# 総RSSで判定しない: mmapしたモデルファイルのページ（RssFile）を含むため、
+# Q4の通常運転でも約4,700MBに達し、旧上限3,584MBを常時超えて
+# 約10分ごとの誤再起動を97回繰り返した（2026-12-25〜26 soak実測）。
+# ホストを圧迫するのは匿名メモリ側（通常 約2,411MB）なので、そちらを見る。
+# ホスト全体の逼迫は MEM_AVAILABLE_MIN_RATIO の緊急判定が別に守る。
+LLAMA_RSS_ANON_LIMIT_MB = {"q4": 3072, "q8": 4096}
 MEM_AVAILABLE_MIN_RATIO = 0.05  # ホスト空きがこれ未満なら緊急再起動
 LLAMA_RESTART_COOLDOWN_SEC = 600
 # 検知クールダウンの永続化先（再起動・更新のたびに同じ検知が再発火しないため）
@@ -790,10 +795,33 @@ class App:
             pass
         return None
 
+    @staticmethod
+    def _rss_anon_mb(pid, proc_root="/proc"):
+        """匿名メモリ MB。status の RssAnon、無ければ smaps_rollup。
+
+        どちらも読めなければ None（判定材料なしとして扱い、
+        総RSSへのフォールバックはしない。誤再起動を避けるため）。
+        """
+        try:
+            with open(f"{proc_root}/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("RssAnon:"):
+                        return int(line.split()[1]) // 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            with open(f"{proc_root}/{pid}/smaps_rollup") as f:
+                for line in f:
+                    if line.startswith("RssAnon:"):
+                        return int(line.split()[1]) // 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
     def _memory_guard(self, now=None):
         """llama-server が膨張したら再起動してメモリを解放する。
 
-        - RSS が上限超え かつ 調査中でない → 再起動
+        - 匿名メモリが上限超え かつ 調査中でない → 再起動
         - ホスト空きが危険水準 → 調査中でも再起動（ホスト保護優先。
           調査はエラー/フォールバック報告になる）
         再起動はクールダウン付き。再起動したら True。
@@ -804,12 +832,15 @@ class App:
         pids = self._llama_pids()
         if not pids:
             return False
-        rss = max((self._rss_mb(pid) or 0) for pid in pids)
+        anon_vals = [v for v in (self._rss_anon_mb(pid) for pid in pids)
+                     if v is not None]
+        rss_anon = max(anon_vals) if anon_vals else None
         kind = (self.config or {}).get("model_kind", "q4")
-        limit = LLAMA_RSS_LIMIT_MB.get(kind, LLAMA_RSS_LIMIT_MB["q4"])
+        limit = LLAMA_RSS_ANON_LIMIT_MB.get(
+            kind, LLAMA_RSS_ANON_LIMIT_MB["q4"])
         ratio = self._mem_available_ratio()
         emergency = ratio is not None and ratio < MEM_AVAILABLE_MIN_RATIO
-        if rss <= limit and not emergency:
+        if (rss_anon is None or rss_anon <= limit) and not emergency:
             return False
         busy = any(j["status"] in ("queued", "running")
                    for j in self.jobs.values())
@@ -823,7 +854,8 @@ class App:
             return False
         self._last_llama_restart = now
         self.chat_add({"id": secrets.token_hex(6), "role": "assistant",
-                       "text": (f"メモリ自己防衛: llama-server RSS {rss}MB"
+                       "text": (f"メモリ自己防衛: llama-server 匿名メモリ "
+                                f"{'不明' if rss_anon is None else str(rss_anon) + 'MB'}"
                                 f"（上限{limit}MB、ホスト空き"
                                 f"{'不明' if ratio is None else format(ratio, '.1%')}）"
                                 "のため再起動してメモリを解放します"),

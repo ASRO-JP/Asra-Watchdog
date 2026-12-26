@@ -126,7 +126,9 @@ llama-server は上限付きで起動します（`serve.sh`）:
 - `systemd-run --scope` の `MemoryMax`（Q4=4G / Q8=6G）+ `MemorySwapMax=0`。
   超えたら Watchdog の llama-server だけが落ちます
 - `oom_score_adj=500` で、メモリ不足時はホストより先に自分が落ちます
-- Web UI が RSS を監視し、上限手前で llama-server を再起動して解放します
+- Web UI が匿名メモリ（RssAnon）を監視し、上限（Q4=3,072MB /
+  Q8=4,096MB、Q8は実測なしの暫定値）を超えたら llama-server を
+  再起動して解放します。総RSSは mmap ページを含むため判定に使いません
   （ホスト空きが5%未満なら調査中でも緊急再起動）
 - systemd ユニット登録時も `MemoryMax`（Q4=4608M / Q8=6656M）+
   `MemorySwapMax=0` + `OOMScoreAdjust=500` が付きます
@@ -174,6 +176,8 @@ python3 soak_test.py --hours 168 --out soak-168h.csv     # 168時間（1週間�
   通常時RSS（約4,700MB、mmapページ含む）を下回るため、約10分ごとの
   再起動繰り返し（97回）が起きていました。長時間安定性はまだ未実証です。
   詳細は [docs/soak-24h.md](../docs/soak-24h.md)。
+  2026-12-26に判定を匿名メモリ（RssAnon）ベースへ修正しました。
+  72時間テスト中の条件変更は [docs/soak-72h.md](../docs/soak-72h.md) に記録します。
 
 ## 常駐・定期チェック・モデル切替
 
