@@ -6,6 +6,7 @@
 - **モデル**: Asra ログ調査モデル v3（4B級、CPUで動くGGUF）。詳細は [model/MODEL-CARD.md](model/MODEL-CARD.md)
 - **システム**: 常駐監視 + 調査ループ + セットアップ画面/管理・チャット画面。詳細は [system/README.md](system/README.md)
 - **評価**: [docs/evaluation-v3.md](docs/evaluation-v3.md)（新規テスト144件で一致97.9%、誤報0%。すべて合成シナリオ）
+- **長時間稼働**: [docs/soak-24h.md](docs/soak-24h.md)（24時間実測。ホストは落ちなかったが、自己防衛の再起動繰り返しが見つかり、安定性は未実証）
 
 ## クイックスタート（コマンド1行）
 
